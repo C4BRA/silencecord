@@ -38,6 +38,24 @@ async fn spawn_node(
     (node, dir)
 }
 
+async fn wait_for<F, Fut>(label: &str, mut cond: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if cond().await {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {label}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 #[tokio::test]
 async fn guild_scoped_ledger_isolation_discoverability_handshake_and_presence() {
     let bot_dir = temp_dir("bot");
@@ -161,17 +179,31 @@ async fn guild_scoped_ledger_isolation_discoverability_handshake_and_presence() 
         .start_handshake_from_card(bob_card, "Hey Bob from Alpha Server!")
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    wait_for("bob receives ledger handshake request", || async {
+        !bob.list_requests().await.unwrap().is_empty()
+    })
+    .await;
     let bob_reqs = bob.list_requests().await.unwrap();
     assert_eq!(bob_reqs.len(), 1);
     let dm_gid = bob.accept_handshake(&bob_reqs[0].request_id).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    wait_for("alice receives accepted DM group", || async {
+        alice.get_group(&dm_gid).await.unwrap().is_some()
+    })
+    .await;
 
     alice
         .send_text_message(&dm_gid, "hello via ledger handshake!", None, false)
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    wait_for("bob receives ledger DM message", || async {
+        bob.list_ordered_messages(&dm_gid).await.unwrap().iter().any(|m| {
+            matches!(
+                &m.msg.content,
+                ChatContent::Text { body, .. } if body == "hello via ledger handshake!"
+            )
+        })
+    })
+    .await;
     let bob_msgs = bob.list_ordered_messages(&dm_gid).await.unwrap();
     assert!(bob_msgs.iter().any(|m| matches!(
         &m.msg.content,

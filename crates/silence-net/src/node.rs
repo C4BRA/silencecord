@@ -2255,6 +2255,24 @@ mod tests {
         (node, dir)
     }
 
+    async fn wait_for<F, Fut>(label: &str, mut cond: F)
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if cond().await {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for {label}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
+
     #[tokio::test]
     async fn end_to_end_three_peer_handshake_group_invites_and_encrypted_media() {
         let (alice, dir_a) = spawn_peer("alice").await;
@@ -2264,18 +2282,27 @@ mod tests {
         // 1. Alice <-> Bob handshake via Contact Link
         let bob_uri = bob.my_contact_uri().await.unwrap();
         alice.start_handshake_by_uri(&bob_uri, "Hey Bob!").await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        wait_for("bob receives handshake request", || async {
+            !bob.list_requests().await.unwrap().is_empty()
+        })
+        .await;
         let bob_reqs = bob.list_requests().await.unwrap();
         assert_eq!(bob_reqs.len(), 1);
         let dm_gid = bob.accept_handshake(&bob_reqs[0].request_id).await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        wait_for("alice receives accepted DM group", || async {
+            alice.get_group(&dm_gid).await.unwrap().is_some()
+        })
+        .await;
 
         // 2. 1-on-1 encrypted DM
         alice
             .send_text_message(&dm_gid, "private 1-to-1 over MLS!", None, false)
             .await
             .unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        wait_for("bob receives 1-on-1 DM", || async {
+            !bob.list_ordered_messages(&dm_gid).await.unwrap().is_empty()
+        })
+        .await;
         let bob_dm_msgs = bob.list_ordered_messages(&dm_gid).await.unwrap();
         assert_eq!(bob_dm_msgs.len(), 1);
         match &bob_dm_msgs[0].msg.content {
@@ -2299,7 +2326,14 @@ mod tests {
             .invite_contacts_to_group(&gid, &[bob.public_identity().await.ed25519_pub])
             .await
             .unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        wait_for("bob receives group invite card", || async {
+            bob.list_ordered_messages(&dm_gid)
+                .await
+                .unwrap()
+                .iter()
+                .any(|m| matches!(&m.msg.content, ChatContent::GroupInviteCard(_)))
+        })
+        .await;
         let bob_dm_msgs = bob.list_ordered_messages(&dm_gid).await.unwrap();
         let invite_card = bob_dm_msgs
             .iter()
@@ -2309,8 +2343,19 @@ mod tests {
             })
             .expect("bob should receive group invite card in DM");
         bob.accept_group_invite_card(&invite_card).await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-        assert!(bob.get_group(&gid).await.unwrap().is_some());
+        wait_for("bob joins MLS group", || async {
+            bob.get_group(&gid).await.unwrap().is_some()
+        })
+        .await;
+        wait_for("alice sees bob in MLS group", || async {
+            alice
+                .get_group(&gid)
+                .await
+                .unwrap()
+                .map(|g| g.members.len() >= 2)
+                .unwrap_or(false)
+        })
+        .await;
 
         // 5. Alice creates shareable silence://invite/... link for Charlie
         let invite_uri = alice
@@ -2318,19 +2363,43 @@ mod tests {
             .await
             .unwrap();
         charlie.join_group_by_invite_uri(&invite_uri).await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-        assert!(charlie.get_group(&gid).await.unwrap().is_some());
+        wait_for("charlie joins MLS group with 3 members", || async {
+            charlie
+                .get_group(&gid)
+                .await
+                .unwrap()
+                .map(|g| g.members.len() >= 3)
+                .unwrap_or(false)
+        })
+        .await;
+        wait_for("alice sees 3 members in MLS group", || async {
+            alice
+                .get_group(&gid)
+                .await
+                .unwrap()
+                .map(|g| g.members.len() >= 3)
+                .unwrap_or(false)
+        })
+        .await;
+        wait_for("bob processes commit adding charlie (3 members)", || async {
+            bob.get_group(&gid)
+                .await
+                .unwrap()
+                .map(|g| g.members.len() >= 3)
+                .unwrap_or(false)
+        })
+        .await;
 
         // 6. All 3 exchange MLS-encrypted group messages
         bob.send_text_message(&gid, "yo squad!", None, false)
             .await
             .unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        let charlie_msgs = charlie.list_ordered_messages(&gid).await.unwrap();
-        assert!(charlie_msgs.iter().any(|m| matches!(
-            &m.msg.content,
-            ChatContent::Text { body, .. } if body == "yo squad!"
-        )));
+        wait_for("charlie receives group message", || async {
+            charlie.list_ordered_messages(&gid).await.unwrap().iter().any(|m| {
+                matches!(&m.msg.content, ChatContent::Text { body, .. } if body == "yo squad!")
+            })
+        })
+        .await;
 
         // 7. Large encrypted file (> INLINE_MEDIA_LIMIT = 48 KiB) transferred via chunk streaming!
         let large_file_path = dir_a.join("secret_payload.bin");
@@ -2342,7 +2411,6 @@ mod tests {
             .send_file_attachment(&gid, &large_file_path, "big encrypted file")
             .await
             .unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
 
         let ptr = match sent_media.msg.content {
             ChatContent::Text { attachments, .. } => attachments[0].clone(),
@@ -2371,7 +2439,12 @@ mod tests {
         // Send twice before Bob accepts.
         alice.start_handshake_by_uri(&bob_uri, "First try").await.unwrap();
         alice.start_handshake_by_uri(&bob_uri, "Second try").await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        wait_for("bob receives updated duplicate request", || async {
+            bob.list_requests().await.unwrap().iter().any(|r| {
+                r.status == RequestStatus::Pending && r.intro_message == "Second try"
+            })
+        })
+        .await;
 
         let bob_pending: Vec<_> = bob
             .list_requests()
@@ -2394,7 +2467,15 @@ mod tests {
 
         // Accepting clears pending requests on both sides, and later sends are rejected cleanly.
         let _dm = bob.accept_handshake(&bob_pending[0].request_id).await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        wait_for("alice clears pending request after accept", || async {
+            alice
+                .list_requests()
+                .await
+                .unwrap()
+                .iter()
+                .all(|r| r.status != RequestStatus::Pending)
+        })
+        .await;
 
         assert!(bob
             .list_requests()
@@ -2421,16 +2502,25 @@ mod tests {
 
         let bob_uri = bob.my_contact_uri().await.unwrap();
         alice.start_handshake_by_uri(&bob_uri, "hi").await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        wait_for("bob receives handshake", || async {
+            !bob.list_requests().await.unwrap().is_empty()
+        })
+        .await;
         let rid = bob.list_requests().await.unwrap()[0].request_id;
         let dm = bob.accept_handshake(&rid).await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        wait_for("alice receives accepted DM", || async {
+            alice.get_group(&dm).await.unwrap().is_some()
+        })
+        .await;
 
         let path = dir_a.join("big.bin");
         let original: Vec<u8> = (0..180_000u32).map(|i| (i % 251) as u8).collect();
         tokio::fs::write(&path, &original).await.unwrap();
         let sent = alice.send_file_attachment(&dm, &path, "resumable").await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        wait_for("bob receives media message", || async {
+            !bob.list_ordered_messages(&dm).await.unwrap().is_empty()
+        })
+        .await;
 
         let ptr = match sent.msg.content {
             ChatContent::Text { attachments, .. } => attachments[0].clone(),
