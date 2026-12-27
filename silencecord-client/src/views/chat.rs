@@ -75,7 +75,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         if let Some(contact) = state.contacts.iter().find(|c| c.dm_group_id == gid) {
             let pk = contact.pub_identity.ed25519_pub;
             header_row = header_row.push(
-                button(text("Safety Number").size(11))
+                button(container(text("Safety Number").size(11)).id("btn-safety-number"))
                     .padding([6, 10])
                     .style(theme::chip_button)
                     .on_press(Message::OpenModal(Modal::SafetyNumber {
@@ -335,12 +335,13 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     }
 
     let input_row = row![
-        button(text("+").size(18))
+        button(container(text("+").size(18)).id("composer-attach"))
             .width(38)
             .height(38)
             .style(theme::chip_button)
             .on_press(Message::PickAndSendAttachment),
         text_input("Send an encrypted message…", &state.composer_text)
+            .id("composer-input")
             .on_input(Message::ComposerChanged)
             .on_submit(Message::SendMessage)
             .padding(10)
@@ -352,7 +353,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         .padding([8, 10])
         .style(theme::chip_button)
         .on_press(Message::ToggleSendEmbeds),
-        button(text("Send").size(13))
+        button(container(text("Send").size(13)).id("composer-send"))
             .padding([9, 18])
             .style(theme::primary_button)
             .on_press(Message::SendMessage),

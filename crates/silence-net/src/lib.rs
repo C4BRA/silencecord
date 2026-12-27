@@ -9,15 +9,16 @@ pub mod updater;
 
 pub use blind_relay::BlindRelayClient;
 pub use discord_oauth::{
-    build_auth_session, run_oauth_flow, run_oauth_flow_with_guilds, OAuthLoginResult,
-    OAuthSession, DEFAULT_DISCORD_CLIENT_ID, DEFAULT_LEDGER_ADDR, DEFAULT_OAUTH_PORT,
-    DEFAULT_OFFICIAL_SERVER_INVITE,
+    build_auth_session, build_auth_session_with_endpoints, run_oauth_flow,
+    run_oauth_flow_with_endpoints, run_oauth_flow_with_guilds, run_oauth_session, OAuthEndpoints,
+    OAuthLoginResult, OAuthSession, DEFAULT_DISCORD_CLIENT_ID, DEFAULT_LEDGER_ADDR,
+    DEFAULT_OAUTH_PORT, DEFAULT_OFFICIAL_SERVER_INVITE,
 };
 pub use ledger_client::LedgerClient;
 pub use local_transport::LocalTcpTransport;
 pub use logs::{ConnectionLog, LogEntry, LogLevel};
 pub use node::{NodeEvent, PeerPresenceInfo, SilenceNode};
-pub use tor::ArtiTorTransport;
+pub use tor::{seed_tor_cache, ArtiTorTransport};
 
 /// Idempotently installs the `aws-lc-rs` rustls `CryptoProvider` as the process default.
 /// `tor-rtcompat` (with `rustls`) requires this before constructing a `TorClient`.

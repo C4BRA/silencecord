@@ -335,6 +335,66 @@ impl ArtiTorTransport {
     pub fn clone_client(&self) -> Arc<TorClient<PreferredRuntime>> {
         self.client.clone()
     }
+
+    pub fn is_onion_reachable(&self) -> bool {
+        self._onion_service.status().state().is_fully_reachable()
+    }
+
+    pub async fn wait_until_reachable(&self, timeout: std::time::Duration) -> Result<()> {
+        if self.is_onion_reachable() {
+            return Ok(());
+        }
+        let mut events = self._onion_service.status_events();
+        let fut = async {
+            while let Some(st) = events.next().await {
+                if st.state().is_fully_reachable() {
+                    return Ok(());
+                }
+            }
+            Err(NetError::Tor(
+                "onion service status stream ended before becoming reachable".into(),
+            ))
+        };
+        tokio::time::timeout(timeout, fut)
+            .await
+            .map_err(|_| NetError::Tor(format!("onion service not reachable within {timeout:?}")))?
+    }
+}
+
+/// Copies cached Tor directory consensus/microdescriptor files (excluding lockfiles) into a fresh
+/// peer's `tor_cache` directory without ever touching `tor_state`. Speeds up multi-account Tor
+/// test swarms by avoiding redownloading ~10k microdescriptors per dummy peer.
+pub fn seed_tor_cache(from_cache_dir: &Path, to_cache_dir: &Path) -> std::io::Result<()> {
+    if !from_cache_dir.is_dir() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(to_cache_dir)?;
+    copy_dir_skip_locks(from_cache_dir, to_cache_dir)
+}
+
+fn copy_dir_skip_locks(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.ends_with(".lock")
+            || name_str.ends_with("-wal")
+            || name_str.ends_with("-shm")
+            || name_str.ends_with("-journal")
+        {
+            continue;
+        }
+        let src_path = entry.path();
+        let dst_path = dst.join(&name);
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            copy_dir_skip_locks(&src_path, &dst_path)?;
+        } else if file_type.is_file() {
+            let _ = std::fs::copy(&src_path, &dst_path);
+        }
+    }
+    Ok(())
 }
 
 #[async_trait]
@@ -352,7 +412,7 @@ impl Transport for ArtiTorTransport {
 
     async fn send_packet(&self, target_addr: &str, packet: &WirePacket) -> Result<()> {
         let mut stream = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
+            std::time::Duration::from_secs(60),
             self.connect_stream(target_addr),
         )
         .await
@@ -370,7 +430,7 @@ impl Transport for ArtiTorTransport {
         packet: &WirePacket,
     ) -> Result<Option<WirePacket>> {
         let mut stream = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
+            std::time::Duration::from_secs(60),
             self.connect_stream(target_addr),
         )
         .await
@@ -381,7 +441,7 @@ impl Transport for ArtiTorTransport {
         })??;
         write_framed_packet(&mut stream, packet).await?;
         let resp = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
+            std::time::Duration::from_secs(45),
             read_framed_packet(&mut stream),
         )
         .await
@@ -416,7 +476,7 @@ impl Transport for ArtiTorTransport {
         progress: Arc<std::sync::atomic::AtomicU64>,
     ) -> Result<u64> {
         let mut stream = tokio::time::timeout(
-            std::time::Duration::from_secs(45),
+            std::time::Duration::from_secs(60),
             self.connect_stream(target_addr),
         )
         .await

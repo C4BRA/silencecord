@@ -9,12 +9,12 @@ use iced::{Element, Length, Subscription, Task};
 use silence_crypto::{DecryptingReader, IdentityKeys, PublicIdentity};
 use silence_media::{decode_animated_gif, GifFrame, InMemoryVideoPlayer};
 use silence_net::updater::{
-    check_for_update, download_and_verify_archive, install_update_for_current_exe,
-    is_localhost_http, relaunch_and_exit, current_target_key, DownloadProgress, UpdateCheckResult,
+    check_for_update, current_target_key, download_and_verify_archive, is_localhost_http,
+    DownloadProgress, UpdateCheckResult,
 };
 use silence_net::{
-    run_oauth_flow_with_guilds, ArtiTorTransport, BlindRelayClient, ConnectionLog,
-    LocalTcpTransport, NetStatus, OAuthLoginResult, PeerPresenceInfo, SilenceNode, Transport,
+    ArtiTorTransport, BlindRelayClient, ConnectionLog, LocalTcpTransport, NetStatus,
+    OAuthLoginResult, PeerPresenceInfo, SilenceNode, Transport,
 };
 use silence_protocol::{
     ChatContent, DiscordProfile, DiscoveryCard, GroupInviteProposal, LedgerGuildDirectory,
@@ -25,10 +25,11 @@ use silence_storage::{
     RequestDirection, RequestStatus, StoredMessage,
 };
 
+use crate::platform::PlatformHooks;
 use crate::theme;
 use crate::views;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AppConfig {
     pub data_dir: PathBuf,
     pub dev_identity: Option<String>,
@@ -41,6 +42,23 @@ pub struct AppConfig {
     pub enforce_updates: bool,
     pub update_manifest_url: String,
     pub update_pubkey: Option<String>,
+    pub disable_default_relays: bool,
+    pub platform: Arc<dyn PlatformHooks>,
+}
+
+impl std::fmt::Debug for AppConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppConfig")
+            .field("data_dir", &self.data_dir)
+            .field("dev_identity", &self.dev_identity)
+            .field("use_local_transport", &self.use_local_transport)
+            .field("local_port", &self.local_port)
+            .field("oauth_port", &self.oauth_port)
+            .field("ledger_addrs", &self.ledger_addrs)
+            .field("enforce_updates", &self.enforce_updates)
+            .field("update_manifest_url", &self.update_manifest_url)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -631,6 +649,7 @@ impl AppState {
                 self.update_progress.reset(target.size);
                 let progress = self.update_progress.clone();
                 let allow_localhost = is_localhost_http(&self.config.update_manifest_url);
+                let platform = Arc::clone(&self.config.platform);
                 Task::perform(
                     async move {
                         let archive_bytes =
@@ -638,12 +657,7 @@ impl AppState {
                                 .await
                                 .map_err(|e| e.to_string())?;
                         let kind = target.archive.clone();
-                        tokio::task::spawn_blocking(move || {
-                            install_update_for_current_exe(&archive_bytes, &kind)
-                                .map_err(|e| e.to_string())
-                        })
-                        .await
-                        .map_err(|e| e.to_string())?
+                        platform.install_update(archive_bytes, kind).await
                     },
                     Message::UpdateInstallFinished,
                 )
@@ -659,7 +673,7 @@ impl AppState {
                 self.update_stage = UpdateStage::Installing {
                     version: "latest".into(),
                 };
-                if let Err(e) = relaunch_and_exit(&exe_path) {
+                if let Err(e) = self.config.platform.relaunch_and_exit(&exe_path) {
                     self.update_stage =
                         UpdateStage::Error(format!("Update installed, failed to relaunch: {e}"));
                 }
@@ -671,7 +685,10 @@ impl AppState {
                 self.update_stage = UpdateStage::Error(format!("Update failed: {err}"));
                 Task::none()
             }
-            Message::QuitApp => std::process::exit(0),
+            Message::QuitApp => {
+                self.config.platform.quit_app();
+                Task::none()
+            }
 
             // ---- OAuth2 Login ----
             Message::OAuthClientIdChanged(val) => {
@@ -701,12 +718,9 @@ impl AppState {
                     format!("Starting Discord OAuth2 PKCE flow on loopback port {}", self.config.oauth_port),
                 );
                 let port = self.config.oauth_port;
+                let platform = Arc::clone(&self.config.platform);
                 Task::perform(
-                    async move {
-                        run_oauth_flow_with_guilds(&cid, port, true)
-                            .await
-                            .map_err(|e| e.to_string())
-                    },
+                    async move { platform.run_oauth(cid, port).await },
                     Message::DiscordOAuthFinished,
                 )
             }
@@ -1035,10 +1049,10 @@ impl AppState {
             }
             Message::CopyText(value, label) => {
                 self.show_toast(format!("Copied {label}"));
-                iced::clipboard::write(value)
+                self.config.platform.write_clipboard(value)
             }
             Message::OpenUrl(u) => {
-                let _ = open::that(u);
+                self.config.platform.open_url(&u);
                 Task::none()
             }
 
@@ -1152,22 +1166,21 @@ impl AppState {
                 self.group_name_input = v;
                 Task::none()
             }
-            Message::PickGroupIcon => Task::perform(
-                async move {
-                    let file = rfd::AsyncFileDialog::new()
-                        .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
-                        .pick_file()
-                        .await?;
-                    let bytes = file.read().await;
-                    let prep = silence_media::strip_exif_and_prepare(
-                        &bytes,
-                        &silence_media::guess_mime(&file.file_name(), &bytes),
-                    )
-                    .ok()?;
-                    Some(prep.thumbnail_png)
-                },
-                Message::GroupIconPicked,
-            ),
+            Message::PickGroupIcon => {
+                let platform = Arc::clone(&self.config.platform);
+                Task::perform(
+                    async move {
+                        let (file_name, bytes) = platform.pick_image_file().await?;
+                        let prep = silence_media::strip_exif_and_prepare(
+                            &bytes,
+                            &silence_media::guess_mime(&file_name, &bytes),
+                        )
+                        .ok()?;
+                        Some(prep.thumbnail_png)
+                    },
+                    Message::GroupIconPicked,
+                )
+            }
             Message::GroupIconPicked(bytes) => {
                 if bytes.is_some() {
                     self.group_icon_bytes = bytes;
@@ -1413,12 +1426,12 @@ impl AppState {
                 };
                 let caption = self.composer_text.trim().to_string();
                 self.composer_text.clear();
+                let platform = Arc::clone(&self.config.platform);
                 Task::perform(
                     async move {
-                        let Some(file) = rfd::AsyncFileDialog::new().pick_file().await else {
+                        let Some(path) = platform.pick_attachment_file().await else {
                             return Ok(());
                         };
-                        let path = file.path().to_path_buf();
                         node.send_file_attachment(&gid, &path, &caption)
                             .await
                             .map(|_| ())
@@ -1493,21 +1506,16 @@ impl AppState {
                 let Some(node) = self.node.clone() else {
                     return Task::none();
                 };
+                let platform = Arc::clone(&self.config.platform);
                 Task::perform(
                     async move {
                         let ct = node.download_media(&ptr).await.map_err(|e| e.to_string())?;
                         let plain = DecryptingReader::new(Cursor::new(&ct), &ptr.file_key)
                             .and_then(|r| r.read_all())
                             .map_err(|e| e.to_string())?;
-                        if let Some(dest) = rfd::AsyncFileDialog::new()
-                            .set_file_name(&ptr.filename)
-                            .save_file()
-                            .await
-                        {
-                            let _ = tokio::fs::write(dest.path(), plain).await;
-                            Ok(format!("Saved decrypted copy of {}", ptr.filename))
-                        } else {
-                            Ok("Save cancelled".into())
+                        match platform.save_file(ptr.filename.clone(), plain).await? {
+                            Some(_) => Ok(format!("Saved decrypted copy of {}", ptr.filename)),
+                            None => Ok("Save cancelled".into()),
                         }
                     },
                     |res: Result<String, String>| match res {
@@ -1655,6 +1663,7 @@ impl AppState {
                 };
                 if self.config.dev_identity.is_none() && !cid.is_empty() {
                     let port = self.config.oauth_port;
+                    let platform = Arc::clone(&self.config.platform);
                     self.show_toast("Opening Discord to verify & register with new ledger…");
                     Task::batch(vec![
                         Task::perform(
@@ -1664,11 +1673,7 @@ impl AppState {
                             |_| Message::Tick,
                         ),
                         Task::perform(
-                            async move {
-                                run_oauth_flow_with_guilds(&cid, port, true)
-                                    .await
-                                    .map_err(|e| e.to_string())
-                            },
+                            async move { platform.run_oauth(cid, port).await },
                             Message::DiscordOAuthFinished,
                         ),
                     ])
@@ -1719,13 +1724,10 @@ impl AppState {
                     return Task::none();
                 }
                 let port = self.config.oauth_port;
+                let platform = Arc::clone(&self.config.platform);
                 self.show_toast("Opening Discord to re-verify all configured ledgers…");
                 Task::perform(
-                    async move {
-                        run_oauth_flow_with_guilds(&cid, port, true)
-                            .await
-                            .map_err(|e| e.to_string())
-                    },
+                    async move { platform.run_oauth(cid, port).await },
                     Message::DiscordOAuthFinished,
                 )
             }
@@ -1761,6 +1763,16 @@ impl AppState {
                 )
             }
             Message::SettingsSaved(Ok(())) => {
+                self.local_profile.discoverable_by_handle = self.settings_discoverable;
+                self.local_profile.appear_offline = self.settings_appear_offline;
+                self.local_profile.ledger_addrs = self.settings_ledger_addrs.clone();
+                self.local_profile.discord_client_id = self.settings_client_id_input.trim().to_string();
+                self.local_profile.relays = self
+                    .settings_relays_input
+                    .split([',', '\n', ' '])
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| l.starts_with("wss://") || l.starts_with("ws://"))
+                    .collect();
                 self.modal = Modal::None;
                 self.show_toast("Settings saved & encrypted");
                 self.trigger_refresh()
@@ -1831,8 +1843,8 @@ impl AppState {
             .width(Length::Fill)
             .height(Length::Fill)
             .align_x(iced::alignment::Horizontal::Center)
-            .align_y(iced::alignment::Vertical::Bottom)
-            .padding(24);
+            .align_y(iced::alignment::Vertical::Top)
+            .padding(16);
             layers.push(toast_el.into());
         }
 
@@ -1956,14 +1968,16 @@ async fn init_node(
             (Arc::new(t), Some(h))
         };
 
-    let relay = BlindRelayClient::new(stored_profile.relays.clone(), tor_handle)
+    if cfg.disable_default_relays {
+        stored_profile.relays.clear();
+        let _ = store.save_profile(&stored_profile);
+    }
+    let relay_urls = stored_profile.relays.clone();
+    let relay = BlindRelayClient::new(relay_urls.clone(), tor_handle)
         .with_log(conn_log.clone());
     conn_log.info(
         "Relay",
-        format!(
-            "Configured {} blind relay(s)",
-            stored_profile.relays.len()
-        ),
+        format!("Configured {} blind relay(s)", relay_urls.len()),
     );
     let node = SilenceNode::start(keys, store, transport, relay, discord_profile)
         .await

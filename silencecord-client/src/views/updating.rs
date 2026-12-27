@@ -115,7 +115,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
                 8.0,
             )),
             row![
-                button(text("Retry Update Check").size(13))
+                button(container(text("Retry Update Check").size(13)).id("retry-update"))
                     .padding([10, 18])
                     .style(theme::primary_button)
                     .on_press(Message::StartUpdateCheck),

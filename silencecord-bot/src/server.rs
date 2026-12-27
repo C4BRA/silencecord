@@ -166,6 +166,7 @@ impl GuildBackend for DiscordGuildBackend {
 pub struct MockGuildBackend {
     guilds: RwLock<HashMap<String, DiscordGuildInfo>>,
     members: RwLock<HashMap<String, HashSet<String>>>,
+    oauth_tokens: RwLock<HashMap<String, (DiscordProfile, Vec<DiscordGuildInfo>)>>,
 }
 
 impl MockGuildBackend {
@@ -185,14 +186,29 @@ impl MockGuildBackend {
             .or_default()
             .insert(user_id.to_string());
     }
+
+    pub async fn register_oauth_token(
+        &self,
+        token: impl Into<String>,
+        profile: DiscordProfile,
+        guilds: Vec<DiscordGuildInfo>,
+    ) {
+        self.oauth_tokens
+            .write()
+            .await
+            .insert(token.into(), (profile, guilds));
+    }
 }
 
 #[async_trait]
 impl GuildBackend for MockGuildBackend {
     async fn verify_oauth_user(
         &self,
-        _access_token: &str,
+        access_token: &str,
     ) -> BotResult<(DiscordProfile, Vec<DiscordGuildInfo>)> {
+        if let Some(entry) = self.oauth_tokens.read().await.get(access_token).cloned() {
+            return Ok(entry);
+        }
         Err(BotError::Ws(
             "OAuth verification unavailable in mock guild mode (use DevRegisterMock)".into(),
         ))
@@ -919,6 +935,27 @@ impl LedgerServer {
 
         Ok((onion_addr, client, onion_service))
     }
+}
+
+/// Waits until a `RunningOnionService` reports `is_fully_reachable()` or `timeout` elapses.
+pub async fn wait_until_onion_reachable(
+    onion: &RunningOnionService,
+    timeout: std::time::Duration,
+) -> bool {
+    if onion.status().state().is_fully_reachable() {
+        return true;
+    }
+    let mut events = onion.status_events();
+    tokio::time::timeout(timeout, async {
+        while let Some(st) = events.next().await {
+            if st.state().is_fully_reachable() {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false)
 }
 
 async fn write_frame<W: AsyncWrite + Unpin, T: Serialize>(

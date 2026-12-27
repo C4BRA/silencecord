@@ -21,7 +21,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
                 row![
                     text(filename).size(15).color(theme::TEXT_PRIMARY),
                     Space::new().width(Length::Fill),
-                    button(text("Close").size(12))
+                    button(container(text("Close").size(12)).id("modal-close"))
                         .padding([6, 12])
                         .style(theme::chip_button)
                         .on_press(Message::CloseModal),
@@ -54,7 +54,7 @@ fn begin_private_chat_modal(state: &AppState) -> Element<'_, Message> {
         row![
             text("Begin Private Chat").size(20).color(theme::TEXT_PRIMARY),
             Space::new().width(Length::Fill),
-            button(text("Close").size(12))
+            button(container(text("Close").size(12)).id("modal-close"))
                 .padding([6, 12])
                 .style(theme::chip_button)
                 .on_press(Message::CloseModal),
@@ -67,11 +67,13 @@ fn begin_private_chat_modal(state: &AppState) -> Element<'_, Message> {
         .size(12)
         .color(theme::TEXT_MUTED),
         text_input("@bob or silence://add/...", &state.handshake_target_input)
+            .id("begin-chat-target")
             .on_input(Message::HandshakeTargetChanged)
             .padding(10)
             .style(theme::input_style)
             .width(Length::Fill),
         text_input("Optional intro message (e.g. Hey, it's Alice!)", &state.handshake_intro_input)
+            .id("begin-chat-intro")
             .on_input(Message::HandshakeIntroChanged)
             .on_submit(Message::SubmitHandshake)
             .padding(10)
@@ -126,7 +128,7 @@ fn create_group_modal(state: &AppState, editing: Option<[u8; 32]>) -> Element<'_
         row![
             text(title).size(20).color(theme::TEXT_PRIMARY),
             Space::new().width(Length::Fill),
-            button(text("Close").size(12))
+            button(container(text("Close").size(12)).id("modal-close"))
                 .padding([6, 12])
                 .style(theme::chip_button)
                 .on_press(Message::CloseModal),
@@ -136,6 +138,7 @@ fn create_group_modal(state: &AppState, editing: Option<[u8; 32]>) -> Element<'_
             .size(12)
             .color(theme::TEXT_MUTED),
         text_input("Group name (e.g. Weekend Squad)", &state.group_name_input)
+            .id("group-name-input")
             .on_input(Message::GroupNameChanged)
             .padding(10)
             .style(theme::input_style)
@@ -204,7 +207,7 @@ fn group_invite_modal(state: &AppState, group_id: [u8; 32]) -> Element<'_, Messa
             .size(20)
             .color(theme::TEXT_PRIMARY),
             Space::new().width(Length::Fill),
-            button(text("Close").size(12))
+            button(container(text("Close").size(12)).id("modal-close"))
                 .padding([6, 12])
                 .style(theme::chip_button)
                 .on_press(Message::CloseModal),
@@ -263,11 +266,17 @@ fn group_invite_modal(state: &AppState, group_id: [u8; 32]) -> Element<'_, Messa
         if !state.generated_invite_uri.is_empty() {
             col = col.push(
                 row![
-                    container(text(&state.generated_invite_uri).size(10).color(theme::TEXT_MUTED))
-                        .padding(8)
-                        .width(Length::Fill)
-                        .style(theme::box_style(theme::BG_INPUT, Some(theme::BORDER_SUBTLE), 6.0)),
-                    button(text("Copy").size(12))
+                    container(
+                        text(&state.generated_invite_uri)
+                            .size(10)
+                            .color(theme::TEXT_MUTED)
+                            .wrapping(text::Wrapping::Glyph),
+                    )
+                    .padding(8)
+                    .width(Length::Fill)
+                    .clip(true)
+                    .style(theme::box_style(theme::BG_INPUT, Some(theme::BORDER_SUBTLE), 6.0)),
+                    button(container(text("Copy").size(12)).id("copy-invite-uri"))
                         .padding([8, 12])
                         .style(theme::emerald_button)
                         .on_press(Message::CopyText(
@@ -320,12 +329,13 @@ fn group_invite_modal(state: &AppState, group_id: [u8; 32]) -> Element<'_, Messa
             text("Join a group with an invite link:").size(12).color(theme::TEXT_MUTED),
             row![
                 text_input("silence://invite/...", &state.join_invite_uri_input)
+                    .id("join-invite-input")
                     .on_input(Message::JoinInviteUriChanged)
                     .on_submit(Message::SubmitJoinByInviteUri)
                     .padding(10)
                     .style(theme::input_style)
                     .width(Length::Fill),
-                button(text("Join").size(12))
+                button(container(text("Join").size(12)).id("join-invite-submit"))
                     .padding([9, 16])
                     .style(theme::primary_button)
                     .on_press(Message::SubmitJoinByInviteUri),
@@ -339,16 +349,17 @@ fn group_invite_modal(state: &AppState, group_id: [u8; 32]) -> Element<'_, Messa
 }
 
 fn settings_modal(state: &AppState) -> Element<'_, Message> {
-    let mut col = column![
-        row![
-            text("Privacy & Network Settings").size(20).color(theme::TEXT_PRIMARY),
-            Space::new().width(Length::Fill),
-            button(text("Close").size(12))
-                .padding([6, 12])
-                .style(theme::chip_button)
-                .on_press(Message::CloseModal),
-        ]
-        .align_y(Alignment::Center),
+    let header = row![
+        text("Privacy & Network Settings").size(20).color(theme::TEXT_PRIMARY),
+        Space::new().width(Length::Fill),
+        button(container(text("Close").size(12)).id("modal-close"))
+            .padding([6, 12])
+            .style(theme::chip_button)
+            .on_press(Message::CloseModal),
+    ]
+    .align_y(Alignment::Center);
+
+    let mut scroll_col = column![
         row![
             text(format!("Network: {}", state.net_status.label()))
                 .size(12)
@@ -369,10 +380,16 @@ fn settings_modal(state: &AppState) -> Element<'_, Message> {
         ]
         .align_y(Alignment::Center),
         row![
-            container(text(format!("Address: {}", state.my_address)).size(11).color(theme::TEXT_MUTED))
-                .padding(8)
-                .width(Length::Fill)
-                .style(theme::box_style(theme::BG_INPUT, Some(theme::BORDER_SUBTLE), 6.0)),
+            container(
+                text(format!("Address: {}", state.my_address))
+                    .size(11)
+                    .color(theme::TEXT_MUTED)
+                    .wrapping(text::Wrapping::Glyph),
+            )
+            .padding(8)
+            .width(Length::Fill)
+            .clip(true)
+            .style(theme::box_style(theme::BG_INPUT, Some(theme::BORDER_SUBTLE), 6.0)),
             button(text("Copy").size(11))
                 .padding([8, 12])
                 .style(theme::chip_button)
@@ -383,10 +400,16 @@ fn settings_modal(state: &AppState) -> Element<'_, Message> {
         ]
         .spacing(8),
         row![
-            container(text(format!("Contact URI: {}", state.my_contact_uri)).size(10).color(theme::TEXT_DIM))
-                .padding(8)
-                .width(Length::Fill)
-                .style(theme::box_style(theme::BG_INPUT, Some(theme::BORDER_SUBTLE), 6.0)),
+            container(
+                text(format!("Contact URI: {}", state.my_contact_uri))
+                    .size(10)
+                    .color(theme::TEXT_DIM)
+                    .wrapping(text::Wrapping::Glyph),
+            )
+            .padding(8)
+            .width(Length::Fill)
+            .clip(true)
+            .style(theme::box_style(theme::BG_INPUT, Some(theme::BORDER_SUBTLE), 6.0)),
             button(text("Copy").size(11))
                 .padding([8, 12])
                 .style(theme::chip_button)
@@ -434,6 +457,7 @@ fn settings_modal(state: &AppState) -> Element<'_, Message> {
                 "Add community bot (<id>.onion:9444 or host:port)",
                 &state.new_ledger_addr_input,
             )
+            .id("settings-new-ledger")
             .on_input(Message::NewLedgerAddrChanged)
             .on_submit(Message::AddCommunityLedger)
             .padding(8)
@@ -485,10 +509,10 @@ fn settings_modal(state: &AppState) -> Element<'_, Message> {
             .width(Length::Fill),
     ]
     .spacing(10)
-    .width(520);
+    .padding([0, 6]);
 
     if let Some(qr) = &state.my_contact_qr {
-        col = col.push(
+        scroll_col = scroll_col.push(
             container(qr_code(qr).cell_size(3))
                 .padding(8)
                 .center_x(Length::Fill)
@@ -497,20 +521,26 @@ fn settings_modal(state: &AppState) -> Element<'_, Message> {
         );
     }
 
-    col = col.push(
-        row![
-            text(format!("SilenceCord v{}", env!("CARGO_PKG_VERSION")))
-                .size(11)
-                .color(theme::TEXT_DIM),
-            Space::new().width(Length::Fill),
-            button(text("Save Settings").size(13))
-                .padding([10, 18])
-                .style(theme::primary_button)
-                .on_press(Message::SaveSettings),
-        ]
-        .align_y(Alignment::Center),
-    );
-    col.into()
+    let footer = row![
+        text(format!("SilenceCord v{}", env!("CARGO_PKG_VERSION")))
+            .size(11)
+            .color(theme::TEXT_DIM),
+        Space::new().width(Length::Fill),
+        button(container(text("Save Settings").size(13)).id("settings-save"))
+            .padding([10, 18])
+            .style(theme::primary_button)
+            .on_press(Message::SaveSettings),
+    ]
+    .align_y(Alignment::Center);
+
+    column![
+        header,
+        scrollable(scroll_col).height(Length::Fixed(500.0)),
+        footer,
+    ]
+    .spacing(12)
+    .width(540)
+    .into()
 }
 
 fn connection_logs_modal(state: &AppState) -> Element<'_, Message> {
@@ -608,7 +638,7 @@ fn connection_logs_modal(state: &AppState) -> Element<'_, Message> {
         .style(theme::box_style(theme::BG_INPUT, Some(theme::BORDER_SUBTLE), 8.0));
 
     let mut footer = row![
-        button(text("Copy Logs").size(12))
+        button(container(text("Copy Logs").size(12)).id("logs-copy"))
             .padding([8, 14])
             .style(theme::primary_button)
             .on_press(Message::CopyText(
@@ -641,7 +671,7 @@ fn connection_logs_modal(state: &AppState) -> Element<'_, Message> {
                 .padding([6, 12])
                 .style(theme::chip_button)
                 .on_press(Message::OpenModal(Modal::Settings)),
-            button(text("Close").size(12))
+            button(container(text("Close").size(12)).id("modal-close"))
                 .padding([6, 12])
                 .style(theme::chip_button)
                 .on_press(Message::CloseModal),
@@ -674,7 +704,7 @@ fn safety_number_modal(state: &AppState, pk: [u8; 32]) -> Element<'_, Message> {
         row![
             text(title).size(18).color(theme::TEXT_PRIMARY),
             Space::new().width(Length::Fill),
-            button(text("Close").size(12))
+            button(container(text("Close").size(12)).id("modal-close"))
                 .padding([6, 12])
                 .style(theme::chip_button)
                 .on_press(Message::CloseModal),
@@ -710,7 +740,7 @@ fn video_player_modal(state: &AppState) -> Element<'_, Message> {
             row![
                 text(title_text).size(16).color(theme::TEXT_PRIMARY),
                 Space::new().width(Length::Fill),
-                button(text("Close").size(12))
+                button(container(text("Close").size(12)).id("modal-close"))
                     .padding([6, 12])
                     .style(theme::chip_button)
                     .on_press(Message::CloseModal),
@@ -797,7 +827,7 @@ fn video_player_modal(state: &AppState) -> Element<'_, Message> {
                 .color(theme::TEXT_PRIMARY),
             Space::new().width(Length::Fill),
             text("In-Memory SCMF Stream").size(10).color(theme::ACCENT_EMERALD),
-            button(text("Close").size(12))
+            button(container(text("Close").size(12)).id("modal-close"))
                 .padding([6, 12])
                 .style(theme::chip_button)
                 .on_press(Message::CloseModal),
@@ -806,7 +836,7 @@ fn video_player_modal(state: &AppState) -> Element<'_, Message> {
         .align_y(Alignment::Center),
         viewport,
         row![
-            button(text(if vs.playing { "⏸ Pause" } else { "▶ Play" }).size(12))
+            button(container(text(if vs.playing { "⏸ Pause" } else { "▶ Play" }).size(12)).id("video-play-toggle"))
                 .padding([7, 14])
                 .style(theme::primary_button)
                 .on_press(Message::VideoTogglePlay),

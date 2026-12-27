@@ -104,6 +104,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
             "Discord Application Client ID (e.g. 123456789012345678)",
             &state.oauth_client_id_input,
         )
+        .id("login-client-id")
         .on_input(Message::OAuthClientIdChanged)
         .padding(10)
         .style(theme::input_style)
@@ -113,6 +114,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
             "Optional Ledger Bot address(es), comma-separated (<id>.onion:9444)",
             &state.login_ledger_addr_input,
         )
+        .id("login-ledger-addr")
         .on_input(Message::LoginLedgerAddrChanged)
         .padding(10)
         .style(theme::input_style)

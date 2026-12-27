@@ -1,11 +1,9 @@
-mod state;
-mod theme;
-mod views;
-
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use clap::Parser;
-use state::AppConfig;
+use silencecord_client::platform::RealPlatform;
+use silencecord_client::state::{self, AppConfig};
 
 /// SilenceCord — Zero-touch E2EE messaging, media & groups over Embedded Tor.
 #[derive(Parser, Debug, Clone)]
@@ -121,6 +119,8 @@ fn main() -> iced::Result {
         enforce_updates,
         update_manifest_url,
         update_pubkey,
+        disable_default_relays: false,
+        platform: Arc::new(RealPlatform),
     };
 
     iced::application(

@@ -17,6 +17,36 @@ env:
   SILENCECORD_RELEASE_PUBKEY: ${{ vars.SILENCECORD_RELEASE_PUBKEY }}
 
 jobs:
+  qa-gate:
+    name: QA Gate (Tests + Headless UI Report)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux build dependencies & ffmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-3-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libfontconfig1-dev \
+            libdbus-1-dev \
+            pkg-config \
+            ffmpeg
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: qa-gate
+      - name: Run workspace tests
+        run: cargo test --workspace
+      - name: Generate headless UI QA report
+        run: cargo run -p silencecord-qa -- report --out-dir target/qa-report
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: qa-report
+          path: target/qa-report
+
   build-client:
     name: Client (${{ matrix.artifact }})
     runs-on: ${{ matrix.os }}
@@ -104,7 +134,7 @@ jobs:
           path: dist/*
 
   publish:
-    needs: [build-client, build-bot]
+    needs: [qa-gate, build-client, build-bot]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:

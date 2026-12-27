@@ -56,7 +56,7 @@ impl LedgerClient {
             let mut prefs = arti_client::StreamPrefs::new();
             prefs.connect_to_onion_services(arti_client::config::BoolOrAuto::Explicit(true));
             let mut stream = tokio::time::timeout(
-                Duration::from_secs(30),
+                Duration::from_secs(60),
                 tor.connect_with_prefs(addr, &prefs),
             )
             .await
@@ -71,7 +71,7 @@ impl LedgerClient {
                 NetError::Tor(msg)
             })?;
             write_ledger_frame(&mut stream, req).await?;
-            tokio::time::timeout(Duration::from_secs(30), read_ledger_frame(&mut stream))
+            tokio::time::timeout(Duration::from_secs(45), read_ledger_frame(&mut stream))
                 .await
                 .map_err(|_| {
                     let msg = format!("Ledger Tor response timeout ({addr})");

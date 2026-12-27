@@ -18,6 +18,33 @@ const DISCORD_TOKEN_URL: &str = "https://discord.com/api/v10/oauth2/token";
 const DISCORD_ME_URL: &str = "https://discord.com/api/v10/users/@me";
 const DISCORD_GUILDS_URL: &str = "https://discord.com/api/v10/users/@me/guilds";
 
+/// Configurable OAuth2 endpoints (defaults to official Discord API; overridable in local QA
+/// tests so dummy Discord accounts exercise the full PKCE S256 authorization flow).
+#[derive(Clone, Debug)]
+pub struct OAuthEndpoints {
+    pub authorize_url: String,
+    pub token_url: String,
+    pub me_url: String,
+    pub guilds_url: String,
+}
+
+impl OAuthEndpoints {
+    pub fn discord_official() -> Self {
+        Self {
+            authorize_url: DISCORD_AUTHORIZE_URL.to_string(),
+            token_url: DISCORD_TOKEN_URL.to_string(),
+            me_url: DISCORD_ME_URL.to_string(),
+            guilds_url: DISCORD_GUILDS_URL.to_string(),
+        }
+    }
+}
+
+impl Default for OAuthEndpoints {
+    fn default() -> Self {
+        Self::discord_official()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct OAuthLoginResult {
     pub profile: DiscordProfile,
@@ -58,6 +85,15 @@ struct DiscordGuildResponse {
 /// Builds an official Discord OAuth2 Authorization Code + PKCE (S256) session
 /// requesting ONLY the minimal `identify guilds` scopes (never user tokens, never message access).
 pub fn build_auth_session(client_id: &str, port: u16) -> Result<OAuthSession> {
+    build_auth_session_with_endpoints(client_id, port, &OAuthEndpoints::discord_official())
+}
+
+/// Builds an OAuth2 Authorization Code + PKCE (S256) session against the given endpoints.
+pub fn build_auth_session_with_endpoints(
+    client_id: &str,
+    port: u16,
+    endpoints: &OAuthEndpoints,
+) -> Result<OAuthSession> {
     let cid = client_id.trim();
     if cid.is_empty() {
         return Err(NetError::OAuth(
@@ -77,7 +113,7 @@ pub fn build_auth_session(client_id: &str, port: u16) -> Result<OAuthSession> {
     let challenge = URL_SAFE_NO_PAD.encode(hasher.finalize());
 
     let redirect_uri = format!("http://127.0.0.1:{port}/callback");
-    let mut url = url::Url::parse(DISCORD_AUTHORIZE_URL)
+    let mut url = url::Url::parse(&endpoints.authorize_url)
         .map_err(|e| NetError::OAuth(e.to_string()))?;
     url.query_pairs_mut()
         .append_pair("client_id", cid)
@@ -104,7 +140,35 @@ pub async fn run_oauth_flow_with_guilds(
     port: u16,
     open_browser: bool,
 ) -> Result<OAuthLoginResult> {
-    let session = build_auth_session(client_id, port)?;
+    run_oauth_flow_with_endpoints(
+        client_id,
+        port,
+        open_browser,
+        &OAuthEndpoints::discord_official(),
+    )
+    .await
+}
+
+/// Runs the OAuth2 PKCE flow against the supplied endpoints.
+pub async fn run_oauth_flow_with_endpoints(
+    client_id: &str,
+    port: u16,
+    open_browser: bool,
+    endpoints: &OAuthEndpoints,
+) -> Result<OAuthLoginResult> {
+    let session = build_auth_session_with_endpoints(client_id, port, endpoints)?;
+    run_oauth_session(client_id, port, &session, open_browser, endpoints).await
+}
+
+/// Executes an already-built `OAuthSession` (lets automated tests pass the exact PKCE
+/// `authorize_url` / `state` / `code_challenge` to a mock authorization server).
+pub async fn run_oauth_session(
+    client_id: &str,
+    port: u16,
+    session: &OAuthSession,
+    open_browser: bool,
+    endpoints: &OAuthEndpoints,
+) -> Result<OAuthLoginResult> {
     let listener = TcpListener::bind(("127.0.0.1", port))
         .await
         .map_err(|e| NetError::OAuth(format!("bind 127.0.0.1:{port}: {e}")))?;
@@ -125,6 +189,7 @@ pub async fn run_oauth_flow_with_guilds(
         &code,
         &session.code_verifier,
         &session.redirect_uri,
+        endpoints,
     )
     .await
 }
@@ -220,10 +285,11 @@ async fn exchange_code_for_login(
     code: &str,
     code_verifier: &str,
     redirect_uri: &str,
+    endpoints: &OAuthEndpoints,
 ) -> Result<OAuthLoginResult> {
     let client = reqwest::Client::new();
     let token_resp = client
-        .post(DISCORD_TOKEN_URL)
+        .post(&endpoints.token_url)
         .form(&[
             ("client_id", client_id),
             ("grant_type", "authorization_code"),
@@ -244,7 +310,7 @@ async fn exchange_code_for_login(
     let token: TokenResponse = token_resp.json().await?;
 
     let me_resp = client
-        .get(DISCORD_ME_URL)
+        .get(&endpoints.me_url)
         .bearer_auth(&token.access_token)
         .send()
         .await?;
@@ -258,7 +324,7 @@ async fn exchange_code_for_login(
     let me: DiscordMeResponse = me_resp.json().await?;
 
     let guilds = match client
-        .get(DISCORD_GUILDS_URL)
+        .get(&endpoints.guilds_url)
         .bearer_auth(&token.access_token)
         .send()
         .await

@@ -68,6 +68,7 @@ pub fn rail(state: &AppState) -> Element<'_, Message> {
 
     let add_group_btn = button(
         container(text("+").size(24).color(theme::ACCENT_EMERALD))
+            .id("rail-add-group")
             .center_x(Length::Fill)
             .center_y(Length::Fill),
     )
@@ -99,6 +100,7 @@ pub fn rail(state: &AppState) -> Element<'_, Message> {
 
     let settings_btn = button(
         container(text("⚙").size(19))
+            .id("rail-settings")
             .center_x(Length::Fill)
             .center_y(Length::Fill),
     )
@@ -181,7 +183,7 @@ pub fn channel_pane(state: &AppState) -> Element<'_, Message> {
                 ]
                 .spacing(1),
                 Space::new().width(Length::Fill),
-                button(text("Settings").size(11))
+                button(container(text("Settings").size(11)).id("sidebar-settings"))
                     .padding([5, 10])
                     .style(theme::chip_button)
                     .on_press(Message::OpenModal(Modal::Settings)),
@@ -358,7 +360,7 @@ fn dms_body(state: &AppState) -> Element<'_, Message> {
         row![
             text("SERVER LEDGERS").size(11).color(theme::TEXT_DIM),
             Space::new().width(Length::Fill),
-            button(text("↻").size(12).color(theme::TEXT_MUTED))
+            button(container(text("↻").size(12).color(theme::TEXT_MUTED)).id("ledger-refresh"))
                 .padding([2, 6])
                 .style(theme::subtle_button(false))
                 .on_press(Message::RefreshLedger),

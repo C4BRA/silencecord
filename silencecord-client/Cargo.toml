@@ -10,6 +10,7 @@ silence-storage.workspace = true
 silence-media.workspace = true
 silence-net.workspace = true
 iced.workspace = true
+futures.workspace = true
 tokio.workspace = true
 rfd.workspace = true
 open.workspace = true
