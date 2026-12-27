@@ -7525,7 +7525,7 @@ dependencies = [
 
 [[package]]
 name = "silence-crypto"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "blake3",
  "chacha20poly1305",
@@ -7548,7 +7548,7 @@ dependencies = [
 
 [[package]]
 name = "silence-media"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "blake3",
  "image",
@@ -7563,7 +7563,7 @@ dependencies = [
 
 [[package]]
 name = "silence-net"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "arti-client",
  "async-trait",
@@ -7606,7 +7606,7 @@ dependencies = [
 
 [[package]]
 name = "silence-protocol"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -7621,7 +7621,7 @@ dependencies = [
 
 [[package]]
 name = "silence-storage"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "hex",
  "postcard",
@@ -7635,7 +7635,7 @@ dependencies = [
 
 [[package]]
 name = "silencecord-bot"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "arti-client",
  "async-trait",
@@ -7667,7 +7667,7 @@ dependencies = [
 
 [[package]]
 name = "silencecord-client"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "arti-client",
  "base64 0.23.1",
@@ -7694,7 +7694,7 @@ dependencies = [
 
 [[package]]
 name = "silencecord-qa"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "arti-client",
  "base64 0.23.1",
