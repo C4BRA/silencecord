@@ -5,6 +5,7 @@ pub mod local_transport;
 pub mod logs;
 pub mod node;
 pub mod tor;
+pub mod updater;
 
 pub use blind_relay::BlindRelayClient;
 pub use discord_oauth::{

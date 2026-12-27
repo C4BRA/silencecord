@@ -8,6 +8,10 @@ use iced::widget::{container, image, qr_code, stack, text};
 use iced::{Element, Length, Subscription, Task};
 use silence_crypto::{DecryptingReader, IdentityKeys, PublicIdentity};
 use silence_media::{decode_animated_gif, GifFrame, InMemoryVideoPlayer};
+use silence_net::updater::{
+    check_for_update, download_and_verify_archive, install_update_for_current_exe,
+    is_localhost_http, relaunch_and_exit, current_target_key, DownloadProgress, UpdateCheckResult,
+};
 use silence_net::{
     run_oauth_flow_with_guilds, ArtiTorTransport, BlindRelayClient, ConnectionLog,
     LocalTcpTransport, NetStatus, OAuthLoginResult, PeerPresenceInfo, SilenceNode, Transport,
@@ -34,12 +38,24 @@ pub struct AppConfig {
     pub env_client_id: Option<String>,
     pub ledger_addrs: Vec<String>,
     pub env_official_invite: Option<String>,
+    pub enforce_updates: bool,
+    pub update_manifest_url: String,
+    pub update_pubkey: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Screen {
+    Updating,
     Login,
     Main,
+}
+
+#[derive(Clone, Debug)]
+pub enum UpdateStage {
+    Checking,
+    Downloading { version: String, notes: String },
+    Installing { version: String },
+    Error(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -147,10 +163,21 @@ pub struct AppState {
     // Toast notification
     pub toast: Option<(String, u8)>,
     pub tick_counter: u64,
+
+    // Mandatory auto-updater
+    pub update_stage: UpdateStage,
+    pub update_progress: DownloadProgress,
+    pub last_bg_update_check_tick: u64,
 }
 
 #[derive(Clone, Debug)]
 pub enum Message {
+    // Auto-updater
+    StartUpdateCheck,
+    UpdateCheckFinished(Result<UpdateCheckResult, String>),
+    UpdateInstallFinished(Result<PathBuf, String>),
+    QuitApp,
+
     // Login
     OAuthClientIdChanged(String),
     LoginLedgerAddrChanged(String),
@@ -325,9 +352,17 @@ impl AppState {
             ),
         );
 
+        let initial_screen = if config.enforce_updates {
+            Screen::Updating
+        } else if dev_mode {
+            Screen::Main
+        } else {
+            Screen::Login
+        };
+        let update_progress = DownloadProgress::new();
         let state = Self {
             config: config.clone(),
-            screen: if dev_mode { Screen::Main } else { Screen::Login },
+            screen: initial_screen,
             active_tab: ActiveTab::Dms,
             active_dm_group_id: None,
             modal: Modal::None,
@@ -379,9 +414,38 @@ impl AppState {
             video_state: None,
             toast: None,
             tick_counter: 0,
+            update_stage: UpdateStage::Checking,
+            update_progress,
+            last_bg_update_check_tick: 0,
         };
 
-        let task = if let Some(dev_handle) = config.dev_identity.clone() {
+        let task = if config.enforce_updates {
+            state.spawn_update_check()
+        } else {
+            state.start_normal_boot()
+        };
+
+        (state, task)
+    }
+
+    fn spawn_update_check(&self) -> Task<Message> {
+        let url = self.config.update_manifest_url.clone();
+        let pubkey = self.config.update_pubkey.clone().unwrap_or_default();
+        let current = env!("CARGO_PKG_VERSION").to_string();
+        let target = current_target_key().to_string();
+        Task::perform(
+            async move {
+                check_for_update(&url, &pubkey, &current, &target)
+                    .await
+                    .map_err(|e| e.to_string())
+            },
+            Message::UpdateCheckFinished,
+        )
+    }
+
+    fn start_normal_boot(&self) -> Task<Message> {
+        let config = self.config.clone();
+        if let Some(dev_handle) = config.dev_identity.clone() {
             let profile = DiscordProfile {
                 discord_id: format!("dev_{dev_handle}"),
                 username: dev_handle.clone(),
@@ -389,17 +453,21 @@ impl AppState {
                 avatar_hash: None,
             };
             Task::perform(
-                init_node(config, Some(profile), None, vec![], live_net_status, conn_log),
+                init_node(
+                    config,
+                    Some(profile),
+                    None,
+                    vec![],
+                    Arc::clone(&self.live_net_status),
+                    self.conn_log.clone(),
+                ),
                 Message::NodeReady,
             )
         } else {
-            // Check if a previously verified Discord profile or saved client ID exists locally
             Task::perform(try_load_existing_profile(config), |res| {
                 Message::ExistingProfileLoaded(res.ok().flatten())
             })
-        };
-
-        (state, task)
+        }
     }
 
     pub fn title(&self) -> String {
@@ -511,6 +579,90 @@ impl AppState {
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            // ---- Mandatory Auto-Updater ----
+            Message::StartUpdateCheck => {
+                self.screen = Screen::Updating;
+                self.update_stage = UpdateStage::Checking;
+                self.conn_log.info("Updater", "Checking for signed release updates…");
+                self.spawn_update_check()
+            }
+            Message::UpdateCheckFinished(Ok(UpdateCheckResult::UpToDate {
+                latest_version, ..
+            })) => {
+                self.conn_log.success(
+                    "Updater",
+                    format!("Client is up to date (v{latest_version})"),
+                );
+                if self.screen == Screen::Updating {
+                    self.screen = if self.config.dev_identity.is_some() {
+                        Screen::Main
+                    } else {
+                        Screen::Login
+                    };
+                    return self.start_normal_boot();
+                }
+                Task::none()
+            }
+            Message::UpdateCheckFinished(Ok(UpdateCheckResult::UpdateAvailable {
+                latest_version,
+                notes,
+                target,
+                ..
+            })) => {
+                self.conn_log.info(
+                    "Updater",
+                    format!("Mandatory update available: v{latest_version} — downloading…"),
+                );
+                self.screen = Screen::Updating;
+                self.update_stage = UpdateStage::Downloading {
+                    version: latest_version.clone(),
+                    notes,
+                };
+                self.update_progress.reset(target.size);
+                let progress = self.update_progress.clone();
+                let allow_localhost = is_localhost_http(&self.config.update_manifest_url);
+                Task::perform(
+                    async move {
+                        let archive_bytes =
+                            download_and_verify_archive(&target, allow_localhost, progress)
+                                .await
+                                .map_err(|e| e.to_string())?;
+                        let kind = target.archive.clone();
+                        tokio::task::spawn_blocking(move || {
+                            install_update_for_current_exe(&archive_bytes, &kind)
+                                .map_err(|e| e.to_string())
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?
+                    },
+                    Message::UpdateInstallFinished,
+                )
+            }
+            Message::UpdateCheckFinished(Err(err)) => {
+                self.conn_log.error("Updater", format!("Update check failed: {err}"));
+                if self.screen == Screen::Updating {
+                    self.update_stage = UpdateStage::Error(err);
+                }
+                Task::none()
+            }
+            Message::UpdateInstallFinished(Ok(exe_path)) => {
+                self.update_stage = UpdateStage::Installing {
+                    version: "latest".into(),
+                };
+                if let Err(e) = relaunch_and_exit(&exe_path) {
+                    self.update_stage =
+                        UpdateStage::Error(format!("Update installed, failed to relaunch: {e}"));
+                }
+                Task::none()
+            }
+            Message::UpdateInstallFinished(Err(err)) => {
+                self.conn_log.error("Updater", format!("Update install failed: {err}"));
+                self.screen = Screen::Updating;
+                self.update_stage = UpdateStage::Error(format!("Update failed: {err}"));
+                Task::none()
+            }
+            Message::QuitApp => std::process::exit(0),
+
             // ---- OAuth2 Login ----
             Message::OAuthClientIdChanged(val) => {
                 self.oauth_client_id_input = val;
@@ -738,6 +890,15 @@ impl AppState {
                 // Poll node snapshot every ~600ms
                 if self.node.is_some() && self.tick_counter % 5 == 0 {
                     tasks.push(self.trigger_refresh());
+                }
+
+                // Re-check for mandatory signed updates every 6 hours while running (180,000 * 120ms)
+                if self.config.enforce_updates
+                    && self.screen == Screen::Main
+                    && self.tick_counter.saturating_sub(self.last_bg_update_check_tick) >= 180_000
+                {
+                    self.last_bg_update_check_tick = self.tick_counter;
+                    tasks.push(self.spawn_update_check());
                 }
 
                 Task::batch(tasks)
@@ -1632,6 +1793,7 @@ impl AppState {
 
     pub fn view(&self) -> Element<'_, Message> {
         let base: Element<'_, Message> = match self.screen {
+            Screen::Updating => views::updating::view(self),
             Screen::Login => views::login::view(self),
             Screen::Main => iced::widget::row![
                 views::sidebar::rail(self),

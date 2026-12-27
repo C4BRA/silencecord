@@ -110,16 +110,38 @@ cargo run -p silencecord-client -- --data-dir /tmp/sc-bob   --dev-identity bob  
 
 ---
 
+## Mandatory Signed Auto-Updates
+
+Every official release binary of `silencecord-client` checks for updates **on launch over direct HTTPS** (hard-blocking launch until the check succeeds, and re-checking every 6 hours while running). There is no opt-out toggle in release builds so every client stays on the same MLS/Tor protocol and receives security fixes immediately.
+
+- Fetches `release-manifest.json` + `.sig` directly from GitHub Releases CDN (no 60/hr `api.github.com` limit).
+- Verifies the **Ed25519 signature** against the compiled-in public key before parsing the manifest, then verifies the archive's **SHA-256 hash** before atomically replacing and relaunching the binary.
+- Local debug builds (`cargo run`) skip mandatory updates automatically unless `--force-update-check` is passed.
+- `silencecord-bot` performs a non-blocking startup check and logs a warning if a newer release exists (never mutating itself inside Docker/systemd).
+
+---
+
 ## Maintainer Release Guide (GitHub Actions)
 
-The release workflow ([.github/workflows/release.yml](.github/workflows/release.yml)) automatically builds **macOS (arm64)**, **Linux (x86_64)**, and **Windows (x86_64)** client binaries plus headless Linux/macOS bot binaries whenever you push a `v*` tag.
+The release workflow ([.github/workflows/release.yml](.github/workflows/release.yml)) automatically builds **macOS (arm64)**, **Linux (x86_64)**, and **Windows (x86_64)** client binaries plus headless Linux/macOS bot binaries and signs `release-manifest.json` whenever you push a `v*` tag.
 
-Before tagging a release, set these **3 public repository Variables** in **GitHub → Settings → Secrets and variables → Actions → Variables** (never put your Bot Token in GitHub Actions):
-- `SILENCECORD_DEFAULT_CLIENT_ID` — your official Discord App OAuth2 Client ID (with `http://127.0.0.1:48123/callback` configured under OAuth2 → Redirects and **Public Client** enabled)
-- `SILENCECORD_DEFAULT_LEDGER_ADDR` — your official bot's `<id>.onion:9444` address
-- `SILENCECORD_OFFICIAL_INVITE` — invite link for the Official SilenceCord Server (`https://discord.gg/...`)
+### 1. Generate Your Ed25519 Release Signing Keypair (One-Time)
+```bash
+cargo run -p silence-net --bin release-sign -- keygen
+```
+Save an offline backup of the printed `SILENCECORD_RELEASE_SIGNING_KEY`.
 
-Then publish a release:
+### 2. Configure GitHub Actions Secret & Variables
+In **GitHub → Settings → Secrets and variables → Actions**:
+- **Secret** (keep private):
+  - `SILENCECORD_RELEASE_SIGNING_KEY` — 64-hex Ed25519 signing seed from `keygen`
+- **Variables** (public defaults baked into binaries — never put `SILENCECORD_BOT_TOKEN` here):
+  - `SILENCECORD_RELEASE_PUBKEY` — 64-hex Ed25519 public key from `keygen`
+  - `SILENCECORD_DEFAULT_CLIENT_ID` — your official Discord App OAuth2 Client ID (with `http://127.0.0.1:48123/callback` configured under OAuth2 → Redirects and **Public Client** enabled)
+  - `SILENCECORD_DEFAULT_LEDGER_ADDR` — your official bot's `<id>.onion:9444` address
+  - `SILENCECORD_OFFICIAL_INVITE` — invite link for the Official SilenceCord Server (`https://discord.gg/...`)
+
+### 3. Tag & Publish
 ```bash
 git tag v0.1.0
 git push --tags

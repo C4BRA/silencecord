@@ -498,10 +498,17 @@ fn settings_modal(state: &AppState) -> Element<'_, Message> {
     }
 
     col = col.push(
-        button(text("Save Settings").size(13))
-            .padding([10, 18])
-            .style(theme::primary_button)
-            .on_press(Message::SaveSettings),
+        row![
+            text(format!("SilenceCord v{}", env!("CARGO_PKG_VERSION")))
+                .size(11)
+                .color(theme::TEXT_DIM),
+            Space::new().width(Length::Fill),
+            button(text("Save Settings").size(13))
+                .padding([10, 18])
+                .style(theme::primary_button)
+                .on_press(Message::SaveSettings),
+        ]
+        .align_y(Alignment::Center),
     );
     col.into()
 }

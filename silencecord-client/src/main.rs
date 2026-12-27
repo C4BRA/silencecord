@@ -42,9 +42,22 @@ struct Cli {
     /// Optional Discord Application Client ID override (skips typing it in the login UI).
     #[arg(long, env = "SILENCECORD_DISCORD_CLIENT_ID")]
     dev_client_id: Option<String>,
+
+    /// Force the mandatory on-launch update check even in debug builds (for testing).
+    #[arg(long)]
+    force_update_check: bool,
+
+    /// Override release manifest URL (defaults to official GitHub Releases CDN).
+    #[arg(long)]
+    update_manifest_url: Option<String>,
+
+    /// Override Ed25519 release signing public key (debug builds only).
+    #[arg(long)]
+    update_pubkey: Option<String>,
 }
 
 fn main() -> iced::Result {
+    silence_net::updater::cleanup_old_binary();
     silence_net::init_tls_provider();
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -73,6 +86,24 @@ fn main() -> iced::Result {
         }
     }
 
+    let baked_pubkey = silence_net::updater::DEFAULT_RELEASE_PUBKEY_HEX
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    // Release builds NEVER accept an external --update-pubkey override so updates cannot be hijacked.
+    let update_pubkey = if cfg!(debug_assertions) {
+        cli.update_pubkey.or(baked_pubkey.clone())
+    } else {
+        baked_pubkey.clone()
+    };
+    let enforce_updates = if cfg!(debug_assertions) {
+        cli.force_update_check
+    } else {
+        baked_pubkey.is_some() || cli.force_update_check
+    };
+    let update_manifest_url = cli
+        .update_manifest_url
+        .unwrap_or_else(|| silence_net::updater::DEFAULT_MANIFEST_URL.to_string());
+
     let cfg = AppConfig {
         data_dir,
         dev_identity: cli.dev_identity,
@@ -87,6 +118,9 @@ fn main() -> iced::Result {
         env_official_invite: std::env::var("SILENCECORD_OFFICIAL_INVITE")
             .ok()
             .or_else(|| silence_net::DEFAULT_OFFICIAL_SERVER_INVITE.map(str::to_string)),
+        enforce_updates,
+        update_manifest_url,
+        update_pubkey,
     };
 
     iced::application(

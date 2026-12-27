@@ -10,10 +10,11 @@ permissions:
 
 env:
   # Public compile-time defaults (configured in GitHub Settings -> Secrets and variables -> Actions -> Variables).
-  # Never put SILENCECORD_BOT_TOKEN here.
+  # Never put SILENCECORD_BOT_TOKEN or SILENCECORD_RELEASE_SIGNING_KEY in Variables.
   SILENCECORD_DEFAULT_CLIENT_ID: ${{ vars.SILENCECORD_DEFAULT_CLIENT_ID }}
   SILENCECORD_DEFAULT_LEDGER_ADDR: ${{ vars.SILENCECORD_DEFAULT_LEDGER_ADDR }}
   SILENCECORD_OFFICIAL_INVITE: ${{ vars.SILENCECORD_OFFICIAL_INVITE }}
+  SILENCECORD_RELEASE_PUBKEY: ${{ vars.SILENCECORD_RELEASE_PUBKEY }}
 
 jobs:
   build-client:
@@ -99,10 +100,41 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
+      - name: Verify signing configuration
+        env:
+          SILENCECORD_RELEASE_SIGNING_KEY: ${{ secrets.SILENCECORD_RELEASE_SIGNING_KEY }}
+          SILENCECORD_RELEASE_PUBKEY: ${{ vars.SILENCECORD_RELEASE_PUBKEY }}
+        run: |
+          if [ -z "$SILENCECORD_RELEASE_SIGNING_KEY" ]; then
+            echo "::error::Missing secret SILENCECORD_RELEASE_SIGNING_KEY (run: cargo run -p silence-net --bin release-sign -- keygen)"
+            exit 1
+          fi
+          if [ -z "$SILENCECORD_RELEASE_PUBKEY" ]; then
+            echo "::error::Missing variable SILENCECORD_RELEASE_PUBKEY (run: cargo run -p silence-net --bin release-sign -- keygen)"
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-sign
+      - name: Generate and Ed25519-sign release manifest
+        env:
+          SILENCECORD_RELEASE_SIGNING_KEY: ${{ secrets.SILENCECORD_RELEASE_SIGNING_KEY }}
+          SILENCECORD_RELEASE_PUBKEY: ${{ vars.SILENCECORD_RELEASE_PUBKEY }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          cargo run --release -p silence-net --bin release-sign -- manifest \
+            --version "$VERSION" \
+            --repo "$GITHUB_REPOSITORY" \
+            --artifacts-dir artifacts \
+            --signing-key "$SILENCECORD_RELEASE_SIGNING_KEY" \
+            --expected-pubkey "$SILENCECORD_RELEASE_PUBKEY" \
+            --out-dir artifacts
       - name: Generate SHA256 checksums
         run: |
           cd artifacts

@@ -62,6 +62,40 @@ async fn main() {
     let cli = Cli::parse();
     let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
 
+    // Non-blocking startup update check notice (bot never mutates itself inside Docker/systemd).
+    if let Some(pubkey) = silence_net::updater::DEFAULT_RELEASE_PUBKEY_HEX
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let pubkey_owned = pubkey.to_string();
+        tokio::spawn(async move {
+            match silence_net::updater::check_for_update(
+                silence_net::updater::DEFAULT_MANIFEST_URL,
+                &pubkey_owned,
+                env!("CARGO_PKG_VERSION"),
+                silence_net::updater::current_target_key(),
+            )
+            .await
+            {
+                Ok(silence_net::updater::UpdateCheckResult::UpdateAvailable {
+                    current_version,
+                    latest_version,
+                    ..
+                }) => {
+                    tracing::warn!(
+                        "A newer SilenceCord release is available: v{latest_version} (running v{current_version}). Update silencecord-bot when convenient."
+                    );
+                }
+                Ok(silence_net::updater::UpdateCheckResult::UpToDate { latest_version, .. }) => {
+                    tracing::info!("silencecord-bot is up to date (v{latest_version})");
+                }
+                Err(e) => {
+                    tracing::debug!("Startup update check skipped: {e}");
+                }
+            }
+        });
+    }
+
     let (backend, discord_api, bot_user_id, bot_invite_url): (
         Arc<dyn GuildBackend>,
         Option<Arc<DiscordBotApi>>,
