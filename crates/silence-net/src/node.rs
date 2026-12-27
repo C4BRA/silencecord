@@ -140,7 +140,12 @@ impl SilenceNode {
         }
         if let Some(default_addr) = DEFAULT_LEDGER_ADDR {
             let trimmed = default_addr.trim();
-            if !trimmed.is_empty() && !profile.ledger_addrs.iter().any(|a| a == trimmed) {
+            let can_reach =
+                !LedgerClient::is_onion_addr(trimmed) || transport.tor_client().is_some();
+            if !trimmed.is_empty()
+                && can_reach
+                && !profile.ledger_addrs.iter().any(|a| a == trimmed)
+            {
                 profile.ledger_addrs.insert(0, trimmed.to_string());
                 dirty = true;
             }
