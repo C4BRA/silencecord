@@ -24,7 +24,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-latest
             artifact: silencecord-client-macos-arm64
             ext: tar.gz
           - os: ubuntu-latest
@@ -44,6 +44,7 @@ jobs:
             libxkbcommon-dev \
             libwayland-dev \
             libfontconfig1-dev \
+            libdbus-1-dev \
             pkg-config
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -76,10 +77,17 @@ jobs:
         include:
           - os: ubuntu-latest
             artifact: silencecord-bot-linux-x86_64
-          - os: macos-14
+          - os: macos-latest
             artifact: silencecord-bot-macos-arm64
     steps:
       - uses: actions/checkout@v4
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libdbus-1-dev \
+            pkg-config
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -101,6 +109,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libdbus-1-dev \
+            pkg-config
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -128,7 +142,7 @@ jobs:
           SILENCECORD_RELEASE_PUBKEY: ${{ vars.SILENCECORD_RELEASE_PUBKEY }}
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          cargo run --release -p silence-net --bin release-sign -- manifest \
+          cargo run -p silence-net --bin release-sign -- manifest \
             --version "$VERSION" \
             --repo "$GITHUB_REPOSITORY" \
             --artifacts-dir artifacts \
