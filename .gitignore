@@ -1,0 +1,13 @@
+/target
+**/*.rs.bk
+.DS_Store
+.env
+.env.*
+*.db
+*.db-shm
+*.db-wal
+*.seed
+tor_state/
+tor_cache/
+encrypted_blobs/
+ledger_state.json

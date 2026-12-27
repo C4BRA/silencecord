@@ -1,0 +1,21 @@
+[Unit]
+Description=SilenceCord Federated Ledger Bot (Tor v3 .onion directory)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=silencecord
+Group=silencecord
+# Create /etc/silencecord-bot.env (chmod 600) containing:
+#   SILENCECORD_BOT_TOKEN=your_discord_bot_token
+#   SILENCECORD_OFFICIAL_GUILD_ID=optional_server_id
+#   SILENCECORD_OFFICIAL_INVITE=https://discord.gg/optional_invite
+EnvironmentFile=/etc/silencecord-bot.env
+StateDirectory=silencecord-bot
+ExecStart=/usr/local/bin/silencecord-bot --data-dir /var/lib/silencecord-bot
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,15 @@
+[package]
+name = "silence-media"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+silence-crypto.workspace = true
+silence-protocol.workspace = true
+image.workspace = true
+reqwest.workspace = true
+blake3.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true
+tracing.workspace = true
