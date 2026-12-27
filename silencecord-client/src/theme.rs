@@ -1,4 +1,5 @@
-use iced::widget::{button, container, text_input};
+use iced::overlay::menu;
+use iced::widget::{button, container, pick_list, text_input};
 use iced::{Background, Border, Color, Shadow, Theme};
 
 // Sleek Discord-minimal dark palette
@@ -169,6 +170,37 @@ pub fn chip_button(_: &Theme, status: button::Status) -> button::Style {
     }
 }
 
+pub fn reaction_chip(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let bg = if active {
+            match status {
+                button::Status::Hovered | button::Status::Pressed => {
+                    Color::from_rgba(0.345, 0.396, 0.949, 0.30)
+                }
+                _ => Color::from_rgba(0.345, 0.396, 0.949, 0.18),
+            }
+        } else {
+            match status {
+                button::Status::Hovered | button::Status::Pressed => {
+                    Color::from_rgb(0.22, 0.24, 0.30)
+                }
+                _ => BG_CARD,
+            }
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: TEXT_PRIMARY,
+            border: Border {
+                color: if active { ACCENT_INDIGO } else { BORDER_SUBTLE },
+                width: 1.0,
+                radius: 12.0.into(),
+            },
+            shadow: Shadow::default(),
+            snap: true,
+        }
+    }
+}
+
 pub fn input_style(_: &Theme, status: text_input::Status) -> text_input::Style {
     let border_color = match status {
         text_input::Status::Focused { .. } => ACCENT_INDIGO,
@@ -186,5 +218,39 @@ pub fn input_style(_: &Theme, status: text_input::Status) -> text_input::Style {
         placeholder: TEXT_DIM,
         value: TEXT_PRIMARY,
         selection: ACCENT_INDIGO,
+    }
+}
+
+pub fn pick_list_style(_: &Theme, status: pick_list::Status) -> pick_list::Style {
+    let border_color = match status {
+        pick_list::Status::Opened { .. } => ACCENT_INDIGO,
+        pick_list::Status::Hovered => Color::from_rgb(0.29, 0.32, 0.39),
+        _ => BORDER_SUBTLE,
+    };
+    pick_list::Style {
+        text_color: TEXT_PRIMARY,
+        placeholder_color: TEXT_DIM,
+        handle_color: TEXT_MUTED,
+        background: Background::Color(BG_INPUT),
+        border: Border {
+            color: border_color,
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+    }
+}
+
+pub fn menu_style(_: &Theme) -> menu::Style {
+    menu::Style {
+        background: Background::Color(BG_MODAL),
+        border: Border {
+            color: BORDER_SUBTLE,
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        text_color: TEXT_PRIMARY,
+        selected_text_color: Color::WHITE,
+        selected_background: Background::Color(ACCENT_INDIGO),
+        shadow: Shadow::default(),
     }
 }

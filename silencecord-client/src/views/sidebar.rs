@@ -1,7 +1,7 @@
-use iced::widget::{button, column, container, image, row, scrollable, text, Space};
+use iced::widget::{button, column, container, image, pick_list, row, scrollable, text, Space};
 use iced::{Alignment, Element, Length};
 
-use crate::state::{ActiveTab, AppState, Message, Modal};
+use crate::state::{ActiveTab, AppState, LedgerOption, Message, Modal};
 use crate::theme;
 
 pub fn rail(state: &AppState) -> Element<'_, Message> {
@@ -32,11 +32,8 @@ pub fn rail(state: &AppState) -> Element<'_, Message> {
     for g in state.groups.iter().filter(|g| !g.metadata.is_dm) {
         let gid = g.metadata.group_id;
         let is_active = state.active_tab == ActiveTab::Group(gid);
-        let content: Element<'_, Message> = if let Some(icon_bytes) = &g.metadata.icon_png {
-            image(image::Handle::from_bytes(icon_bytes.clone()))
-                .width(44)
-                .height(44)
-                .into()
+        let content: Element<'_, Message> = if let Some((_, handle)) = state.group_icon_handles.get(&gid) {
+            image(handle.clone()).width(44).height(44).into()
         } else {
             let initials: String = g
                 .metadata
@@ -400,12 +397,35 @@ fn dms_body(state: &AppState) -> Element<'_, Message> {
             .discord_profile
             .as_ref()
             .map(|p| p.discord_id.as_str());
-        for dir in &state.ledger_directories {
-            col = col.push(
-                text(format!("{} ({})", dir.guild_name, dir.members.len()))
-                    .size(11)
-                    .color(theme::ACCENT_INDIGO),
-            );
+        let options: Vec<LedgerOption> = state
+            .ledger_directories
+            .iter()
+            .map(|d| LedgerOption {
+                guild_id: d.guild_id.clone(),
+                label: format!("{} ({})", d.guild_name, d.members.len()),
+            })
+            .collect();
+        let selected_id = state
+            .selected_ledger_guild_id
+            .as_deref()
+            .filter(|id| state.ledger_directories.iter().any(|d| d.guild_id == *id))
+            .unwrap_or_else(|| state.ledger_directories[0].guild_id.as_str());
+        let selected_opt = options.iter().find(|o| o.guild_id == selected_id).cloned();
+
+        col = col.push(
+            pick_list(options, selected_opt, Message::SelectLedger)
+                .width(Length::Fill)
+                .padding([6, 10])
+                .text_size(12)
+                .style(theme::pick_list_style)
+                .menu_style(theme::menu_style),
+        );
+
+        if let Some(dir) = state
+            .ledger_directories
+            .iter()
+            .find(|d| d.guild_id == selected_id)
+        {
             for member in &dir.members {
                 let is_me = my_discord_id == Some(member.discord_id.as_str())
                     || state.my_pub.as_ref() == Some(&member.card.pub_identity);

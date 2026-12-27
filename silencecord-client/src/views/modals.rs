@@ -16,7 +16,9 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         Modal::Settings => settings_modal(state),
         Modal::ConnectionLogs => connection_logs_modal(state),
         Modal::SafetyNumber { contact_pubkey } => safety_number_modal(state, *contact_pubkey),
-        Modal::ImageLightbox { filename, handle } => {
+        Modal::ImageLightbox {
+            filename, handle, ..
+        } => {
             column![
                 row![
                     text(filename).size(15).color(theme::TEXT_PRIMARY),
@@ -148,8 +150,8 @@ fn create_group_modal(state: &AppState, editing: Option<[u8; 32]>) -> Element<'_
                 .padding([8, 12])
                 .style(theme::chip_button)
                 .on_press(Message::PickGroupIcon),
-            if let Some(bytes) = &state.group_icon_bytes {
-                Element::from(image(image::Handle::from_bytes(bytes.clone())).width(44).height(44))
+            if let Some(handle) = &state.group_icon_preview_handle {
+                Element::from(image(handle.clone()).width(44).height(44))
             } else {
                 text("No icon selected").size(11).color(theme::TEXT_DIM).into()
             },

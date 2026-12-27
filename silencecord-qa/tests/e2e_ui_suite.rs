@@ -5,7 +5,9 @@ use iced::Size;
 use silence_protocol::ChatContent;
 use silence_storage::{RequestDirection, RequestStatus};
 use silencecord_bot::{GuildBackend, LedgerServer, LedgerServerConfig, MockGuildBackend};
-use silencecord_client::state::{ActiveTab, Message, Modal, Screen, UpdateStage};
+use silencecord_client::state::{
+    ActiveTab, DisappearingPreset, LedgerOption, Message, Modal, Screen, UpdateStage,
+};
 use silencecord_qa::media_fixtures;
 use silencecord_qa::{
     make_test_config, temp_dir, AppDriver, DummyAccount, DummyDiscordServer, MockUpdateMode,
@@ -215,8 +217,61 @@ async fn test_03_federated_ledgers_phonebook_discoverability_and_presence() {
         })
         .await
         .unwrap();
-    assert!(d_alice.find_text_contains("@bob"));
-    assert!(d_alice.find_text_contains("@charlie"));
+    // Ledger dropdown MUST default to the first/official server and only render its members.
+    let first_gid = d_alice.app.ledger_directories[0].guild_id.clone();
+    assert_eq!(
+        d_alice.app.selected_ledger_guild_id.as_deref(),
+        Some(first_gid.as_str())
+    );
+    if first_gid == "g_official" {
+        assert!(d_alice.find_text_contains("@bob"));
+        assert!(!d_alice.find_text_contains("@charlie"));
+    } else {
+        assert!(d_alice.find_text_contains("@charlie"));
+        assert!(!d_alice.find_text_contains("@bob"));
+    }
+    // Switching the ledger dropdown flips which server's members are displayed.
+    let other_gid = if first_gid == "g_official" {
+        "g_community"
+    } else {
+        "g_official"
+    };
+    let other_label = d_alice
+        .app
+        .ledger_directories
+        .iter()
+        .find(|d| d.guild_id == other_gid)
+        .map(|d| format!("{} ({})", d.guild_name, d.members.len()))
+        .unwrap();
+    d_alice
+        .dispatch(Message::SelectLedger(LedgerOption {
+            guild_id: other_gid.to_string(),
+            label: other_label,
+        }))
+        .await
+        .unwrap();
+    if other_gid == "g_official" {
+        assert!(d_alice.find_text_contains("@bob"));
+        assert!(!d_alice.find_text_contains("@charlie"));
+    } else {
+        assert!(d_alice.find_text_contains("@charlie"));
+        assert!(!d_alice.find_text_contains("@bob"));
+    }
+    // Switch back to Official Server for the rest of the test.
+    let off_label = d_alice
+        .app
+        .ledger_directories
+        .iter()
+        .find(|d| d.guild_id == "g_official")
+        .map(|d| format!("{} ({})", d.guild_name, d.members.len()))
+        .unwrap();
+    d_alice
+        .dispatch(Message::SelectLedger(LedgerOption {
+            guild_id: "g_official".into(),
+            label: off_label,
+        }))
+        .await
+        .unwrap();
 
     // Bob MUST NOT see Charlie (strict guild-scoped isolation).
     d_bob.click_id("ledger-refresh").await.unwrap();
@@ -472,7 +527,7 @@ async fn test_04_handshakes_dedup_reject_and_dm_safety_number_logs() {
         .await
         .unwrap();
 
-    // Reply & reaction from Bob.
+    // Reply & reactions from Bob (regression test: deterministic order + per-user toggle).
     let alice_msg_id = d_bob
         .app
         .messages
@@ -481,10 +536,40 @@ async fn test_04_handshakes_dedup_reject_and_dm_safety_number_logs() {
         .unwrap()
         .msg
         .msg_id;
+    for emoji in ["👍", "❤️", "😂"] {
+        d_bob
+            .dispatch(Message::SendReaction(alice_msg_id, emoji.into()))
+            .await
+            .unwrap();
+    }
+    d_bob
+        .wait_until(Duration::from_secs(5), "all 3 reactions rendered", |d| {
+            d.find_text("👍 1") && d.find_text("❤️ 1") && d.find_text("😂 1")
+        })
+        .await
+        .unwrap();
+    let expected_order = vec!["👍 1".to_string(), "❤️ 1".to_string(), "😂 1".to_string()];
+    for _ in 0..8 {
+        d_bob.tick().await.unwrap();
+        let chips: Vec<String> = d_bob
+            .dump_visible_texts()
+            .into_iter()
+            .filter(|t| t == "👍 1" || t == "❤️ 1" || t == "😂 1" || t == "👍 2")
+            .collect();
+        assert_eq!(chips, expected_order, "reaction chips must keep deterministic order across ticks");
+    }
+    // Clicking 👍 a second time from the same user toggles it off instead of duplicating to 👍 2.
     d_bob
         .dispatch(Message::SendReaction(alice_msg_id, "👍".into()))
         .await
         .unwrap();
+    d_bob
+        .wait_until(Duration::from_secs(5), "thumbs-up toggled off", |d| {
+            !d.find_text("👍 1") && !d.find_text("👍 2") && d.find_text("❤️ 1") && d.find_text("😂 1")
+        })
+        .await
+        .unwrap();
+
     d_bob
         .dispatch(Message::SetReplyTo(Some(alice_msg_id)))
         .await
@@ -706,6 +791,40 @@ async fn test_05_media_exif_strip_gif_and_resumable_video_streaming() {
             .wait_for_text("▶ Play Encrypted", Duration::from_secs(15))
             .await
             .unwrap();
+        // Regression test: video thumbnail Handle must be cached once and keep the exact same ID across ticks.
+        let vid_ptr = d_bob
+            .app
+            .messages
+            .iter()
+            .find_map(|m| match &m.msg.content {
+                ChatContent::Text { attachments, .. } => {
+                    attachments.iter().find(|p| p.filename == "qa_clip.mp4").cloned()
+                }
+                _ => None,
+            })
+            .unwrap();
+        if vid_ptr.thumbnail_bytes.is_some() {
+            d_bob
+                .wait_until(Duration::from_secs(5), "video thumbnail cached", |d| {
+                    d.app.media_thumbnails.contains_key(&vid_ptr.media_id)
+                })
+                .await
+                .unwrap();
+            let initial_id = d_bob
+                .app
+                .media_thumbnails
+                .get(&vid_ptr.media_id)
+                .unwrap()
+                .id();
+            for _ in 0..6 {
+                d_bob.tick().await.unwrap();
+            }
+            assert_eq!(
+                d_bob.app.media_thumbnails.get(&vid_ptr.media_id).unwrap().id(),
+                initial_id,
+                "video thumbnail Handle ID must stay stable across refresh ticks"
+            );
+        }
         d_bob.click_text("▶ Play Encrypted").await.unwrap();
         d_bob
             .wait_until(Duration::from_secs(15), "video modal decoded frame", |d| {
@@ -902,4 +1021,227 @@ async fn test_06_mls_group_chat_custom_invites_and_restart_persistence() {
         .wait_for_text("Welcome squad!", Duration::from_secs(10))
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn test_07_disappearing_messages_on_view_and_media_purge() {
+    let discord = DummyDiscordServer::start().await.unwrap();
+    discord.add_guild("g1", "Ephemeral").await;
+    let alice = DummyAccount::preset("alice", &["g1"]);
+    let bob = DummyAccount::preset("bob", &["g1"]);
+    discord.add_account(alice.clone()).await;
+    discord.add_account(bob.clone()).await;
+
+    let mut d_alice = login_driver("ea", temp_dir("exp-a"), &discord, &alice, vec![]).await;
+    let mut d_bob = login_driver("eb", temp_dir("exp-b"), &discord, &bob, vec![]).await;
+
+    let bob_uri = d_bob.app.my_contact_uri.clone();
+    d_alice
+        .app
+        .node
+        .as_ref()
+        .unwrap()
+        .start_handshake_by_uri(&bob_uri, "burn test")
+        .await
+        .unwrap();
+    d_bob
+        .wait_until(Duration::from_secs(10), "bob req", |d| !d.app.requests.is_empty())
+        .await
+        .unwrap();
+    d_bob.click_text("Accept").await.unwrap();
+    d_alice
+        .wait_until(Duration::from_secs(10), "alice sees bob", |d| !d.app.contacts.is_empty())
+        .await
+        .unwrap();
+    let dm_gid = d_alice.app.contacts[0].dm_group_id;
+    d_alice.dispatch(Message::SelectDmContact(dm_gid)).await.unwrap();
+
+    // 1. Alice sets disappearing timer via UI preset -> Bob receives and syncs it!
+    d_alice
+        .dispatch(Message::SetDisappearingTimer(DisappearingPreset::Secs30))
+        .await
+        .unwrap();
+    d_bob
+        .wait_until(Duration::from_secs(10), "bob synced 30s timer", |d| {
+            d.app
+                .node
+                .as_ref()
+                .is_some()
+                && d.app.requests.iter().all(|r| r.status != RequestStatus::Pending)
+        })
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if d_bob
+            .app
+            .node
+            .as_ref()
+            .unwrap()
+            .get_group_disappearing_ttl(&dm_gid)
+            .await
+            .unwrap()
+            == Some(30)
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "bob never synced 30s timer");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // 2. Use a short 1s TTL to verify on-viewing countdown + true deletion end-to-end.
+    d_alice
+        .app
+        .node
+        .as_ref()
+        .unwrap()
+        .set_group_disappearing_ttl(&dm_gid, Some(1))
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if d_bob
+            .app
+            .node
+            .as_ref()
+            .unwrap()
+            .get_group_disappearing_ttl(&dm_gid)
+            .await
+            .unwrap()
+            == Some(1)
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "bob never synced 1s timer");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Move Bob back to the Welcome screen (accepting a handshake auto-opens the DM).
+    d_bob.app.active_dm_group_id = None;
+    d_bob.tick().await.unwrap();
+    assert!(d_bob.app.active_dm_group_id.is_none());
+    d_alice
+        .click_and_type_id("composer-input", "top secret burn after reading", true)
+        .await
+        .unwrap();
+    let img_path = temp_dir("exp-src").join("secret.jpg");
+    std::fs::write(&img_path, media_fixtures::make_jpeg_with_exif(120, 90)).unwrap();
+    d_alice.platform.queue_attachment_pick(img_path);
+    d_alice.click_id("composer-attach").await.unwrap();
+
+    // Wait for Bob's node to receive both encrypted messages while unviewed.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let media_id = loop {
+        let msgs = d_bob
+            .app
+            .node
+            .as_ref()
+            .unwrap()
+            .list_ordered_messages(&dm_gid)
+            .await
+            .unwrap();
+        let found = msgs.iter().find_map(|m| match m.msg.content.unwrap_inner() {
+            ChatContent::Text { attachments, .. } => attachments.first().map(|p| p.media_id),
+            _ => None,
+        });
+        let has_text = msgs.iter().any(|m| {
+            matches!(
+                m.msg.content.unwrap_inner(),
+                ChatContent::Text { body, .. } if body == "top secret burn after reading"
+            )
+        });
+        if has_text {
+            if let Some(mid) = found {
+                break mid;
+            }
+        }
+        assert!(tokio::time::Instant::now() < deadline, "bob never received expiring msgs");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+
+    // Wait past 1s TTL: Alice already viewed on send -> purged! Bob has NOT viewed -> still intact!
+    tokio::time::sleep(Duration::from_millis(1400)).await;
+    d_alice.tick().await.unwrap();
+    d_alice.app.node.as_ref().unwrap().purge_expired_messages().await.unwrap();
+    d_alice.tick().await.unwrap();
+    assert!(
+        !d_alice
+            .app
+            .node
+            .as_ref()
+            .unwrap()
+            .list_ordered_messages(&dm_gid)
+            .await
+            .unwrap()
+            .iter()
+            .any(|m| matches!(
+                m.msg.content.unwrap_inner(),
+                ChatContent::Text { body, .. } if body == "top secret burn after reading"
+            )),
+        "sender's expiring message must be purged after TTL"
+    );
+    assert!(
+        !d_alice
+            .app
+            .node
+            .as_ref()
+            .unwrap()
+            .has_media_blob(&media_id)
+            .await,
+        "sender's expiring encrypted blob must be deleted from disk"
+    );
+
+    d_bob.app.node.as_ref().unwrap().purge_expired_messages().await.unwrap();
+    assert!(
+        d_bob
+            .app
+            .node
+            .as_ref()
+            .unwrap()
+            .list_ordered_messages(&dm_gid)
+            .await
+            .unwrap()
+            .iter()
+            .any(|m| matches!(
+                m.msg.content.unwrap_inner(),
+                ChatContent::Text { body, .. } if body == "top secret burn after reading"
+            )),
+        "unviewed expiring message must NOT be purged before recipient opens the chat"
+    );
+
+    // Now Bob opens/views the DM -> countdown starts on viewing!
+    d_bob.dispatch(Message::SelectDmContact(dm_gid)).await.unwrap();
+    d_bob
+        .wait_for_text("top secret burn after reading", Duration::from_secs(5))
+        .await
+        .unwrap();
+    d_bob
+        .wait_until(Duration::from_secs(5), "bob decrypted expiring image", |d| {
+            d.app.decrypted_images.contains_key(&media_id)
+        })
+        .await
+        .unwrap();
+
+    // Wait past 1s TTL after viewing -> Bob's message, UI handles, and disk blob are all purged!
+    tokio::time::sleep(Duration::from_millis(1400)).await;
+    d_bob.app.node.as_ref().unwrap().purge_expired_messages().await.unwrap();
+    d_bob.dispatch(Message::SelectDmContact(dm_gid)).await.unwrap();
+    assert!(
+        !d_bob.find_text_contains("top secret burn after reading"),
+        "viewed expiring message must disappear from Bob's UI"
+    );
+    assert!(
+        !d_bob.app.decrypted_images.contains_key(&media_id),
+        "expired image handle must be evicted from memory"
+    );
+    assert!(
+        !d_bob
+            .app
+            .node
+            .as_ref()
+            .unwrap()
+            .has_media_blob(&media_id)
+            .await,
+        "expired encrypted blob must be deleted from disk"
+    );
 }

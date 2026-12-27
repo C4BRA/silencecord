@@ -96,7 +96,7 @@ impl DummyPeer {
                         if sm.msg.sender_pubkey == my_pk {
                             continue;
                         }
-                        match sm.msg.content {
+                        match sm.msg.content.unwrap_inner().clone() {
                             ChatContent::GroupInviteCard(prop) => {
                                 let _ = node.accept_group_invite_card(&prop).await;
                             }

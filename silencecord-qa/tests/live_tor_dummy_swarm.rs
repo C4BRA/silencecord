@@ -148,7 +148,7 @@ async fn wait_for_msg(
     loop {
         if let Ok(msgs) = node.list_ordered_messages(gid).await {
             if msgs.iter().any(|m| {
-                matches!(&m.msg.content, ChatContent::Text { body, .. } if body.contains(needle))
+                matches!(m.msg.content.unwrap_inner(), ChatContent::Text { body, .. } if body.contains(needle))
             }) {
                 return;
             }

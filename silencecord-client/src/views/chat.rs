@@ -1,11 +1,11 @@
-use std::collections::HashMap;
-
-use iced::widget::{button, column, container, image, row, scrollable, text, text_input, Space};
+use iced::widget::{
+    button, column, container, image, pick_list, row, scrollable, text, text_input, Space,
+};
 use iced::{Alignment, Element, Length};
-use silence_protocol::{ChatContent, MediaPointer};
+use silence_protocol::{current_timestamp_ms, format_ttl_label, ChatContent, MediaPointer};
 use silence_storage::DeliveryState;
 
-use crate::state::{ActiveTab, AppState, Message, Modal};
+use crate::state::{aggregate_reactions, ActiveTab, AppState, DisappearingPreset, Message, Modal};
 use crate::theme;
 
 pub fn view(state: &AppState) -> Element<'_, Message> {
@@ -67,6 +67,15 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
             10.0,
         )),
         Space::new().width(Length::Fill),
+        pick_list(
+            DisappearingPreset::ALL,
+            Some(DisappearingPreset::from_secs(state.current_disappearing_ttl)),
+            Message::SetDisappearingTimer,
+        )
+        .padding([5, 10])
+        .text_size(11)
+        .style(theme::pick_list_style)
+        .menu_style(theme::menu_style),
     ]
     .spacing(10)
     .align_y(Alignment::Center);
@@ -107,33 +116,24 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         .width(Length::Fill)
         .style(theme::box_style(theme::BG_CHAT, Some(theme::BORDER_SUBTLE), 0.0));
 
-    // Aggregate reactions per target message ID
-    let mut reactions: HashMap<[u8; 32], HashMap<String, usize>> = HashMap::new();
-    for sm in &state.messages {
-        if let ChatContent::Reaction {
-            target_msg_id,
-            emoji,
-            add,
-        } = &sm.msg.content
-        {
-            let entry = reactions
-                .entry(*target_msg_id)
-                .or_default()
-                .entry(emoji.clone())
-                .or_insert(0);
-            if *add {
-                *entry += 1;
-            } else {
-                *entry = entry.saturating_sub(1);
-            }
-        }
-    }
+    // Aggregate reactions deterministically in first-seen chronological order per sender
+    let reactions = aggregate_reactions(&state.messages);
 
     let mut msg_col = column![].spacing(10).padding([12, 18]);
     let mut text_count = 0usize;
+    let now_ms = current_timestamp_ms();
     for sm in &state.messages {
-        match &sm.msg.content {
+        match sm.msg.content.unwrap_inner() {
             ChatContent::Reaction { .. } | ChatContent::PeerAnnouncement { .. } => continue,
+            ChatContent::DisappearingTimerUpdate { ttl_secs } => {
+                let sender = state.contact_name_for(&sm.msg.sender_pubkey);
+                let label = match ttl_secs {
+                    Some(secs) => format!("⏱ {sender} set disappearing messages to {}", format_ttl_label(*secs)),
+                    None => format!("⏱ {sender} turned off disappearing messages"),
+                };
+                msg_col = msg_col.push(text(label).size(11).color(theme::ACCENT_AMBER));
+                continue;
+            }
             ChatContent::GroupMetaUpdate(meta) => {
                 msg_col = msg_col.push(
                     text(format!("ℹ Group updated to '{}'", meta.name))
@@ -198,11 +198,28 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
                 };
                 let time_str = format_ts(sm.msg.hlc_ms);
 
+                let exp_badge: Element<'_, Message> =
+                    if let Some((ttl_secs, expires_at_opt)) =
+                        state.message_expirations.get(&sm.msg.msg_id)
+                    {
+                        let rem_secs = match expires_at_opt {
+                            Some(exp_ms) => exp_ms.saturating_sub(now_ms).div_ceil(1000).max(1),
+                            None => *ttl_secs,
+                        };
+                        text(format!("⏱ {}", format_ttl_label(rem_secs)))
+                            .size(10)
+                            .color(theme::ACCENT_AMBER)
+                            .into()
+                    } else {
+                        Space::new().width(0).into()
+                    };
+
                 let mut inner = column![
                     row![
                         text(sender).size(13).color(theme::TEXT_PRIMARY),
                         text(time_str).size(10).color(theme::TEXT_DIM),
                         text(delivery_badge).size(10).color(theme::ACCENT_EMERALD),
+                        exp_badge,
                         Space::new().width(Length::Fill),
                         button(text("↩").size(11))
                             .padding([2, 6])
@@ -228,7 +245,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
 
                 if let Some(rid) = reply_to {
                     if let Some(parent) = state.messages.iter().find(|m| &m.msg.msg_id == rid) {
-                        if let ChatContent::Text { body: pb, .. } = &parent.msg.content {
+                        if let ChatContent::Text { body: pb, .. } = parent.msg.content.unwrap_inner() {
                             let snippet: String = pb.chars().take(60).collect();
                             inner = inner.push(
                                 container(text(format!("↪ {snippet}")).size(11).color(theme::TEXT_DIM))
@@ -260,11 +277,8 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
                     if let Some(desc) = &em.description {
                         ecol = ecol.push(text(desc).size(12).color(theme::TEXT_MUTED));
                     }
-                    if let Some(thumb) = &em.thumbnail_bytes {
-                        ecol = ecol.push(
-                            image(image::Handle::from_bytes(thumb.clone()))
-                                .width(180),
-                        );
+                    if let Some(handle) = state.embed_thumbnails.get(&em.url) {
+                        ecol = ecol.push(image(handle.clone()).width(180));
                     }
                     inner = inner.push(
                         container(ecol)
@@ -279,15 +293,20 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
                     inner = inner.push(attachment_card(state, ptr));
                 }
 
-                // Reactions row
-                if let Some(rmap) = reactions.get(&sm.msg.msg_id) {
+                // Reactions row (deterministic order, per-user toggle highlight)
+                if let Some(rlist) = reactions.get(&sm.msg.msg_id) {
+                    let my_pk = state.my_pub.as_ref().map(|m| m.ed25519_pub);
                     let mut rrow = row![].spacing(6);
-                    for (emoji, count) in rmap {
-                        if *count > 0 {
+                    for (emoji, senders) in rlist {
+                        if !senders.is_empty() {
+                            let reacted_by_me = my_pk
+                                .as_ref()
+                                .map(|pk| senders.contains(pk))
+                                .unwrap_or(false);
                             rrow = rrow.push(
-                                button(text(format!("{emoji} {count}")).size(11))
+                                button(text(format!("{emoji} {}", senders.len())).size(11))
                                     .padding([3, 8])
-                                    .style(theme::chip_button)
+                                    .style(theme::reaction_chip(reacted_by_me))
                                     .on_press(Message::SendReaction(sm.msg.msg_id, emoji.clone())),
                             );
                         }
@@ -442,13 +461,12 @@ fn attachment_card<'a>(state: &'a AppState, ptr: &'a MediaPointer) -> Element<'a
             .spacing(4)
             .into();
         }
-        let preview: Element<'a, Message> = if let Some(thumb) = &ptr.thumbnail_bytes {
-            image(image::Handle::from_bytes(thumb.clone()))
-                .width(220)
-                .into()
-        } else {
-            text("Encrypted image").size(12).color(theme::TEXT_MUTED).into()
-        };
+        let preview: Element<'a, Message> =
+            if let Some(handle) = state.media_thumbnails.get(&ptr.media_id) {
+                image(handle.clone()).width(220).into()
+            } else {
+                text("Encrypted image").size(12).color(theme::TEXT_MUTED).into()
+            };
         return container(
             {
                 let mut c = column![
@@ -479,10 +497,8 @@ fn attachment_card<'a>(state: &'a AppState, ptr: &'a MediaPointer) -> Element<'a
 
     if ptr.is_video() {
         let mut vcol = column![].spacing(6);
-        if let Some(thumb) = &ptr.thumbnail_bytes {
-            vcol = vcol.push(
-                image(image::Handle::from_bytes(thumb.clone())).width(260),
-            );
+        if let Some(handle) = state.media_thumbnails.get(&ptr.media_id) {
+            vcol = vcol.push(image(handle.clone()).width(260));
         }
         let dur = ptr
             .duration_ms

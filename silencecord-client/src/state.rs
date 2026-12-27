@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -17,8 +17,8 @@ use silence_net::{
     OAuthLoginResult, PeerPresenceInfo, SilenceNode, Transport,
 };
 use silence_protocol::{
-    ChatContent, DiscordProfile, DiscoveryCard, GroupInviteProposal, LedgerGuildDirectory,
-    MediaPointer,
+    current_timestamp_ms, format_ttl_label, ChatContent, DiscordProfile, DiscoveryCard,
+    GroupInviteProposal, LedgerGuildDirectory, MediaPointer,
 };
 use silence_storage::{
     ContactRecord, EncryptedStore, GroupRecord, HandshakeRequestRecord, LocalProfile,
@@ -82,6 +82,75 @@ pub enum ActiveTab {
     Group([u8; 32]),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisappearingPreset {
+    Off,
+    Secs30,
+    Mins5,
+    Hour1,
+    Hours24,
+    Days7,
+}
+
+impl DisappearingPreset {
+    pub const ALL: &'static [DisappearingPreset] = &[
+        DisappearingPreset::Off,
+        DisappearingPreset::Secs30,
+        DisappearingPreset::Mins5,
+        DisappearingPreset::Hour1,
+        DisappearingPreset::Hours24,
+        DisappearingPreset::Days7,
+    ];
+
+    pub fn to_secs(self) -> Option<u64> {
+        match self {
+            DisappearingPreset::Off => None,
+            DisappearingPreset::Secs30 => Some(30),
+            DisappearingPreset::Mins5 => Some(300),
+            DisappearingPreset::Hour1 => Some(3600),
+            DisappearingPreset::Hours24 => Some(86_400),
+            DisappearingPreset::Days7 => Some(7 * 86_400),
+        }
+    }
+
+    pub fn from_secs(secs: Option<u64>) -> Self {
+        match secs {
+            None | Some(0) => DisappearingPreset::Off,
+            Some(30) => DisappearingPreset::Secs30,
+            Some(300) => DisappearingPreset::Mins5,
+            Some(3600) => DisappearingPreset::Hour1,
+            Some(86_400) => DisappearingPreset::Hours24,
+            Some(604_800) => DisappearingPreset::Days7,
+            Some(_) => DisappearingPreset::Off,
+        }
+    }
+}
+
+impl std::fmt::Display for DisappearingPreset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DisappearingPreset::Off => write!(f, "⏱ Off"),
+            DisappearingPreset::Secs30 => write!(f, "⏱ 30s"),
+            DisappearingPreset::Mins5 => write!(f, "⏱ 5m"),
+            DisappearingPreset::Hour1 => write!(f, "⏱ 1h"),
+            DisappearingPreset::Hours24 => write!(f, "⏱ 24h"),
+            DisappearingPreset::Days7 => write!(f, "⏱ 7d"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LedgerOption {
+    pub guild_id: String,
+    pub label: String,
+}
+
+impl std::fmt::Display for LedgerOption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.label)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Modal {
     None,
@@ -91,7 +160,11 @@ pub enum Modal {
     Settings,
     ConnectionLogs,
     SafetyNumber { contact_pubkey: [u8; 32] },
-    ImageLightbox { filename: String, handle: image::Handle },
+    ImageLightbox {
+        media_id: [u8; 32],
+        filename: String,
+        handle: image::Handle,
+    },
     VideoPlayer,
 }
 
@@ -145,10 +218,17 @@ pub struct AppState {
     pub groups: Vec<GroupRecord>,
     pub messages: Vec<StoredMessage>,
     pub ledger_directories: Vec<LedgerGuildDirectory>,
+    pub selected_ledger_guild_id: Option<String>,
+    pub current_disappearing_ttl: Option<u64>,
+    pub message_expirations: HashMap<[u8; 32], (u64, Option<u64>)>,
     pub peer_presence: HashMap<[u8; 32], PeerPresenceInfo>,
     pub official_invite_url: Option<String>,
     pub bot_invite_url: Option<String>,
     pub decrypted_images: HashMap<[u8; 32], image::Handle>,
+    pub media_thumbnails: HashMap<[u8; 32], image::Handle>,
+    pub embed_thumbnails: HashMap<String, image::Handle>,
+    pub group_icon_handles: HashMap<[u8; 32], (Vec<u8>, image::Handle)>,
+    pub group_icon_preview_handle: Option<image::Handle>,
     pub gif_animations: HashMap<[u8; 32], GifAnimState>,
     pub pending_media_downloads: HashSet<[u8; 32]>,
     pub media_downloads: HashMap<[u8; 32], (u64, u64)>,
@@ -220,6 +300,7 @@ pub enum Message {
     SelectDmsTab,
     SelectGroupTab([u8; 32]),
     SelectDmContact([u8; 32]),
+    SelectLedger(LedgerOption),
     OpenModal(Modal),
     CloseModal,
     CopyText(String, String),
@@ -259,6 +340,8 @@ pub enum Message {
     SetReplyTo(Option<[u8; 32]>),
     SendMessage,
     SendReaction([u8; 32], String),
+    SetDisappearingTimer(DisappearingPreset),
+    DisappearingTimerSaved(Result<Option<u64>, String>),
     PickAndSendAttachment,
     AttachmentSent(Result<(), String>),
     MessageSent(Result<(), String>),
@@ -341,6 +424,9 @@ pub struct SnapshotData {
     pub groups: Vec<GroupRecord>,
     pub messages: Vec<StoredMessage>,
     pub ledger_directories: Vec<LedgerGuildDirectory>,
+    pub disappearing_ttl: Option<u64>,
+    pub message_expirations: HashMap<[u8; 32], (u64, Option<u64>)>,
+    pub purged_media_ids: Vec<[u8; 32]>,
     pub peer_presence: HashMap<[u8; 32], PeerPresenceInfo>,
     pub official_invite_url: Option<String>,
     pub bot_invite_url: Option<String>,
@@ -408,10 +494,17 @@ impl AppState {
             groups: vec![],
             messages: vec![],
             ledger_directories: vec![],
+            selected_ledger_guild_id: None,
+            current_disappearing_ttl: None,
+            message_expirations: HashMap::new(),
             peer_presence: HashMap::new(),
             official_invite_url: config.env_official_invite.clone(),
             bot_invite_url: None,
             decrypted_images: HashMap::new(),
+            media_thumbnails: HashMap::new(),
+            embed_thumbnails: HashMap::new(),
+            group_icon_handles: HashMap::new(),
+            group_icon_preview_handle: None,
             gif_animations: HashMap::new(),
             pending_media_downloads: HashSet::new(),
             media_downloads: HashMap::new(),
@@ -571,15 +664,27 @@ impl AppState {
             return Task::none();
         };
         let active_gid = self.current_group_id();
+        let is_main = self.screen == Screen::Main;
         Task::perform(
             async move {
+                let _ = node.purge_expired_messages().await;
+                let purged_media_ids = node.drain_purged_media_ids().await;
+                if is_main {
+                    if let Some(gid) = active_gid {
+                        let _ = node.mark_group_viewed(&gid).await;
+                    }
+                }
                 let contacts = node.list_contacts().await.unwrap_or_default();
                 let requests = node.list_requests().await.unwrap_or_default();
                 let groups = node.list_groups().await.unwrap_or_default();
-                let messages = if let Some(gid) = active_gid {
-                    node.list_ordered_messages(&gid).await.unwrap_or_default()
+                let (messages, disappearing_ttl, message_expirations) = if let Some(gid) = active_gid
+                {
+                    let msgs = node.list_ordered_messages(&gid).await.unwrap_or_default();
+                    let ttl = node.get_group_disappearing_ttl(&gid).await.ok().flatten();
+                    let exps = node.list_group_expirations(&gid).await.unwrap_or_default();
+                    (msgs, ttl, exps)
                 } else {
-                    vec![]
+                    (vec![], None, HashMap::new())
                 };
                 let ledger_directories = node.list_ledger_directories().await;
                 let peer_presence = node.peer_presence_map().await;
@@ -594,6 +699,9 @@ impl AppState {
                     groups,
                     messages,
                     ledger_directories,
+                    disappearing_ttl,
+                    message_expirations,
+                    purged_media_ids,
                     peer_presence,
                     official_invite_url,
                     bot_invite_url,
@@ -939,6 +1047,42 @@ impl AppState {
                 self.groups = snap.groups;
                 self.messages = snap.messages;
                 self.ledger_directories = snap.ledger_directories;
+                self.current_disappearing_ttl = snap.disappearing_ttl;
+                self.message_expirations = snap.message_expirations;
+                // Default ledger dropdown to the first/official server when unset or removed.
+                let selected_valid = self
+                    .selected_ledger_guild_id
+                    .as_ref()
+                    .map(|id| self.ledger_directories.iter().any(|d| &d.guild_id == id))
+                    .unwrap_or(false);
+                if !selected_valid {
+                    self.selected_ledger_guild_id =
+                        self.ledger_directories.first().map(|d| d.guild_id.clone());
+                }
+                // Evict any media handles whose backing messages expired.
+                for media_id in &snap.purged_media_ids {
+                    self.decrypted_images.remove(media_id);
+                    self.media_thumbnails.remove(media_id);
+                    self.gif_animations.remove(media_id);
+                    self.pending_media_downloads.remove(media_id);
+                    if self
+                        .active_video_ptr
+                        .as_ref()
+                        .map(|p| &p.media_id == media_id)
+                        .unwrap_or(false)
+                    {
+                        self.active_video_ptr = None;
+                        self.video_state = None;
+                        if matches!(self.modal, Modal::VideoPlayer) {
+                            self.modal = Modal::None;
+                        }
+                    }
+                    if let Modal::ImageLightbox { media_id: open_id, .. } = &self.modal {
+                        if open_id == media_id {
+                            self.modal = Modal::None;
+                        }
+                    }
+                }
                 self.peer_presence = snap.peer_presence;
                 if snap.official_invite_url.is_some() {
                     self.official_invite_url = snap.official_invite_url;
@@ -948,11 +1092,59 @@ impl AppState {
                 }
                 self.media_downloads = snap.media_downloads;
 
+                // Cache decoded RGBA image handles once per media/embed/group so `view()` never
+                // recreates `image::Handle::from_bytes(...)` IDs (which made thumbnails collapse to
+                // 0px and re-decode every 600ms tick).
+                for g in &self.groups {
+                    let gid = g.metadata.group_id;
+                    if let Some(icon_bytes) = &g.metadata.icon_png {
+                        let needs_update = match self.group_icon_handles.get(&gid) {
+                            Some((prev, _)) => prev != icon_bytes,
+                            None => true,
+                        };
+                        if needs_update {
+                            if let Some(handle) = decode_rgba_handle(icon_bytes) {
+                                self.group_icon_handles
+                                    .insert(gid, (icon_bytes.clone(), handle));
+                            }
+                        }
+                    } else {
+                        self.group_icon_handles.remove(&gid);
+                    }
+                }
+                for sm in &self.messages {
+                    if let ChatContent::Text {
+                        embeds,
+                        attachments,
+                        ..
+                    } = sm.msg.content.unwrap_inner()
+                    {
+                        for em in embeds {
+                            if !self.embed_thumbnails.contains_key(&em.url) {
+                                if let Some(thumb) = &em.thumbnail_bytes {
+                                    if let Some(handle) = decode_rgba_handle(thumb) {
+                                        self.embed_thumbnails.insert(em.url.clone(), handle);
+                                    }
+                                }
+                            }
+                        }
+                        for ptr in attachments {
+                            if !self.media_thumbnails.contains_key(&ptr.media_id) {
+                                if let Some(thumb) = &ptr.thumbnail_bytes {
+                                    if let Some(handle) = decode_rgba_handle(thumb) {
+                                        self.media_thumbnails.insert(ptr.media_id, handle);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // Automatically decrypt any inline or locally-cached image/GIF previews in memory
                 let mut img_tasks = Vec::new();
                 if let Some(node) = self.node.clone() {
                     for sm in &self.messages {
-                        if let ChatContent::Text { attachments, .. } = &sm.msg.content {
+                        if let ChatContent::Text { attachments, .. } = sm.msg.content.unwrap_inner() {
                             for ptr in attachments {
                                 if (ptr.is_image() || ptr.is_gif())
                                     && !self.decrypted_images.contains_key(&ptr.media_id)
@@ -1020,16 +1212,26 @@ impl AppState {
                 self.reply_to_msg_id = None;
                 self.trigger_refresh()
             }
+            Message::SelectLedger(opt) => {
+                self.selected_ledger_guild_id = Some(opt.guild_id);
+                Task::none()
+            }
             Message::OpenModal(m) => {
                 if let Modal::CreateGroup { editing_group_id } = &m {
                     if let Some(gid) = editing_group_id {
                         if let Some(g) = self.groups.iter().find(|g| &g.metadata.group_id == gid) {
                             self.group_name_input = g.metadata.name.clone();
                             self.group_icon_bytes = g.metadata.icon_png.clone();
+                            self.group_icon_preview_handle = g
+                                .metadata
+                                .icon_png
+                                .as_deref()
+                                .and_then(decode_rgba_handle);
                         }
                     } else {
                         self.group_name_input.clear();
                         self.group_icon_bytes = None;
+                        self.group_icon_preview_handle = None;
                         self.selected_invite_contacts.clear();
                     }
                 }
@@ -1182,7 +1384,8 @@ impl AppState {
                 )
             }
             Message::GroupIconPicked(bytes) => {
-                if bytes.is_some() {
+                if let Some(ref raw) = bytes {
+                    self.group_icon_preview_handle = decode_rgba_handle(raw);
                     self.group_icon_bytes = bytes;
                     self.show_toast("Group icon stripped of EXIF & loaded");
                 }
@@ -1402,15 +1605,57 @@ impl AppState {
                 let Some(gid) = self.current_group_id() else {
                     return Task::none();
                 };
+                let add = if let Some(me) = &self.my_pub {
+                    let reactions = aggregate_reactions(&self.messages);
+                    !reactions
+                        .get(&target_msg_id)
+                        .and_then(|list| list.iter().find(|(e, _)| e == &emoji))
+                        .map(|(_, senders)| senders.contains(&me.ed25519_pub))
+                        .unwrap_or(false)
+                } else {
+                    true
+                };
                 Task::perform(
                     async move {
-                        node.send_reaction(&gid, target_msg_id, &emoji, true)
+                        node.send_reaction(&gid, target_msg_id, &emoji, add)
                             .await
                             .map(|_| ())
                             .map_err(|e| e.to_string())
                     },
                     Message::MessageSent,
                 )
+            }
+            Message::SetDisappearingTimer(preset) => {
+                let Some(node) = self.node.clone() else {
+                    return Task::none();
+                };
+                let Some(gid) = self.current_group_id() else {
+                    return Task::none();
+                };
+                let ttl = preset.to_secs();
+                self.current_disappearing_ttl = ttl;
+                Task::perform(
+                    async move {
+                        node.set_group_disappearing_ttl(&gid, ttl)
+                            .await
+                            .map(|_| ttl)
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::DisappearingTimerSaved,
+                )
+            }
+            Message::DisappearingTimerSaved(Ok(ttl)) => {
+                self.current_disappearing_ttl = ttl;
+                let msg = match ttl {
+                    Some(s) => format!("Disappearing messages set to {}", format_ttl_label(s)),
+                    None => "Disappearing messages turned off".into(),
+                };
+                self.show_toast(msg);
+                self.trigger_refresh()
+            }
+            Message::DisappearingTimerSaved(Err(err)) => {
+                self.show_toast(format!("Timer update failed: {err}"));
+                Task::none()
             }
             Message::MessageSent(Ok(())) => self.trigger_refresh(),
             Message::MessageSent(Err(err)) => {
@@ -1496,8 +1741,9 @@ impl AppState {
                             }
                         }
                     } else if mime.starts_with("image/") {
-                        self.decrypted_images
-                            .insert(media_id, image::Handle::from_bytes(bytes));
+                        if let Some(handle) = decode_rgba_handle(&bytes) {
+                            self.decrypted_images.insert(media_id, handle);
+                        }
                     }
                 }
                 Task::none()
@@ -1527,6 +1773,7 @@ impl AppState {
             Message::OpenImageLightbox(ptr) => {
                 if let Some(handle) = self.decrypted_images.get(&ptr.media_id).cloned() {
                     self.modal = Modal::ImageLightbox {
+                        media_id: ptr.media_id,
                         filename: ptr.filename,
                         handle,
                     };
@@ -1852,14 +2099,61 @@ impl AppState {
     }
 }
 
+fn decode_rgba_handle(bytes: &[u8]) -> Option<image::Handle> {
+    if bytes.is_empty() {
+        return None;
+    }
+    match ::image::load_from_memory(bytes) {
+        Ok(img) => {
+            let rgba = img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            Some(image::Handle::from_rgba(w, h, rgba.into_raw()))
+        }
+        Err(_) => Some(image::Handle::from_bytes(bytes.to_vec())),
+    }
+}
+
+/// Aggregates reactions in deterministic first-seen chronological order and tracks active
+/// reactors per `(target_msg_id, emoji)` by sender pubkey so toggles never duplicate counts.
+pub fn aggregate_reactions(
+    messages: &[StoredMessage],
+) -> HashMap<[u8; 32], Vec<(String, BTreeSet<[u8; 32]>)>> {
+    let mut out: HashMap<[u8; 32], Vec<(String, BTreeSet<[u8; 32]>)>> = HashMap::new();
+    for sm in messages {
+        if let ChatContent::Reaction {
+            target_msg_id,
+            emoji,
+            add,
+        } = sm.msg.content.unwrap_inner()
+        {
+            let list = out.entry(*target_msg_id).or_default();
+            let senders = if let Some((_, set)) = list.iter_mut().find(|(e, _)| e == emoji) {
+                set
+            } else {
+                list.push((emoji.clone(), BTreeSet::new()));
+                &mut list.last_mut().unwrap().1
+            };
+            if *add {
+                senders.insert(sm.msg.sender_pubkey);
+            } else {
+                senders.remove(&sm.msg.sender_pubkey);
+            }
+        }
+    }
+    let _ = current_timestamp_ms();
+    out
+}
+
 fn parse_ledger_addrs(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
     for part in raw.split([',', '\n', ' ']) {
         let trimmed = part.trim();
         if !trimmed.is_empty() && !out.iter().any(|a: &String| a == trimmed) {
-            out.push(trimmed.to_string());
+            let _ = current_timestamp_ms();
+    out.push(trimmed.to_string());
         }
     }
+    let _ = current_timestamp_ms();
     out
 }
 

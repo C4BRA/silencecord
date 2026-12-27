@@ -102,6 +102,7 @@ pub struct SilenceNode {
     media_progress: Arc<RwLock<HashMap<[u8; 32], (Arc<std::sync::atomic::AtomicU64>, u64)>>>,
     official_server_invite: Arc<RwLock<Option<String>>>,
     bot_invite_url: Arc<RwLock<Option<String>>>,
+    pending_purged_media: Arc<RwLock<Vec<[u8; 32]>>>,
     events_tx: broadcast::Sender<NodeEvent>,
     http: reqwest::Client,
 }
@@ -199,6 +200,8 @@ impl SilenceNode {
                 }
             }
         }
+        // Purge any messages that expired while the app was closed.
+        let _ = store.purge_expired_messages(current_timestamp_ms());
         transport.set_media_blobs_dir(store.blobs_dir().to_path_buf());
 
         let ledger_client = LedgerClient::new(transport.tor_client(), ConnectionLog::new());
@@ -220,6 +223,7 @@ impl SilenceNode {
             media_progress: Arc::new(RwLock::new(HashMap::new())),
             official_server_invite: Arc::new(RwLock::new(initial_official_invite)),
             bot_invite_url: Arc::new(RwLock::new(None)),
+            pending_purged_media: Arc::new(RwLock::new(Vec::new())),
             events_tx,
             http: reqwest::Client::new(),
         });
@@ -233,6 +237,20 @@ impl SilenceNode {
                     if let (Some(tx), Some(r)) = (reply_tx, resp) {
                         let _ = tx.send(r);
                     }
+                }
+            });
+        }
+
+        // Background sweeper for disappearing messages & encrypted media blobs.
+        {
+            let weak_node = Arc::downgrade(&node);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    let Some(n) = weak_node.upgrade() else {
+                        break;
+                    };
+                    let _ = n.purge_expired_messages().await;
                 }
             });
         }
@@ -1281,6 +1299,66 @@ impl SilenceNode {
         Ok(())
     }
 
+    // ---- Disappearing Messages ----
+    pub async fn get_group_disappearing_ttl(&self, group_id: &[u8; 32]) -> Result<Option<u64>> {
+        let inner = self.inner.lock().await;
+        Ok(inner.store.get_group_disappearing_ttl(group_id)?)
+    }
+
+    pub async fn set_group_disappearing_ttl(
+        &self,
+        group_id: &[u8; 32],
+        ttl_secs: Option<u64>,
+    ) -> Result<()> {
+        {
+            let inner = self.inner.lock().await;
+            inner.store.set_group_disappearing_ttl(group_id, ttl_secs)?;
+        }
+        self.send_chat_content(
+            group_id,
+            ChatContent::DisappearingTimerUpdate { ttl_secs },
+        )
+        .await?;
+        let _ = self.events_tx.send(NodeEvent::StateChanged);
+        Ok(())
+    }
+
+    pub async fn mark_group_viewed(&self, group_id: &[u8; 32]) -> Result<usize> {
+        let inner = self.inner.lock().await;
+        Ok(inner
+            .store
+            .mark_group_messages_viewed(group_id, current_timestamp_ms())?)
+    }
+
+    pub async fn list_group_expirations(
+        &self,
+        group_id: &[u8; 32],
+    ) -> Result<HashMap<[u8; 32], (u64, Option<u64>)>> {
+        let inner = self.inner.lock().await;
+        Ok(inner.store.list_group_expirations(group_id)?)
+    }
+
+    pub async fn purge_expired_messages(&self) -> Result<silence_storage::PurgedExpired> {
+        let purged = {
+            let inner = self.inner.lock().await;
+            inner.store.purge_expired_messages(current_timestamp_ms())?
+        };
+        if !purged.media_ids.is_empty() {
+            self.pending_purged_media
+                .write()
+                .await
+                .extend_from_slice(&purged.media_ids);
+        }
+        if !purged.msg_ids.is_empty() {
+            let _ = self.events_tx.send(NodeEvent::StateChanged);
+        }
+        Ok(purged)
+    }
+
+    pub async fn drain_purged_media_ids(&self) -> Vec<[u8; 32]> {
+        std::mem::take(&mut *self.pending_purged_media.write().await)
+    }
+
     // ---- Messaging ----
     pub async fn send_text_message(
         &self,
@@ -1297,16 +1375,20 @@ impl SilenceNode {
                 }
             }
         }
-        self.send_chat_content(
-            group_id,
-            ChatContent::Text {
-                body: body.to_string(),
-                reply_to,
-                embeds,
-                attachments: vec![],
+        let inner_content = ChatContent::Text {
+            body: body.to_string(),
+            reply_to,
+            embeds,
+            attachments: vec![],
+        };
+        let content = match self.get_group_disappearing_ttl(group_id).await? {
+            Some(ttl_secs) => ChatContent::Expiring {
+                ttl_secs,
+                inner: Box::new(inner_content),
             },
-        )
-        .await
+            None => inner_content,
+        };
+        self.send_chat_content(group_id, content).await
     }
 
     pub async fn send_reaction(
@@ -1407,16 +1489,20 @@ impl SilenceNode {
             inner.store.save_media_blob(&ptr, &ciphertext)?;
         }
 
-        self.send_chat_content(
-            group_id,
-            ChatContent::Text {
-                body: caption.to_string(),
-                reply_to: None,
-                embeds: vec![],
-                attachments: vec![ptr],
+        let inner_content = ChatContent::Text {
+            body: caption.to_string(),
+            reply_to: None,
+            embeds: vec![],
+            attachments: vec![ptr],
+        };
+        let content = match self.get_group_disappearing_ttl(group_id).await? {
+            Some(ttl_secs) => ChatContent::Expiring {
+                ttl_secs,
+                inner: Box::new(inner_content),
             },
-        )
-        .await
+            None => inner_content,
+        };
+        self.send_chat_content(group_id, content).await
     }
 
     pub async fn active_media_downloads(&self) -> HashMap<[u8; 32], (u64, u64)> {
@@ -1606,6 +1692,17 @@ impl SilenceNode {
             inner
                 .store
                 .store_mls_envelope(group_id, &env_hash, &mls_ct, now_ms)?;
+
+            // Sender immediately counts as having viewed their own expiring message.
+            if let Some(ttl_secs) = msg.content.expiring_ttl_secs() {
+                inner.store.record_message_expiration(
+                    &msg.msg_id,
+                    group_id,
+                    ttl_secs,
+                    Some(now_ms + ttl_secs * 1000),
+                    Some(&env_hash),
+                )?;
+            }
 
             let mut stored = StoredMessage {
                 msg,
@@ -2157,6 +2254,21 @@ impl SilenceNode {
                         }
                         inner.store.upsert_group(&g)?;
                     }
+                }
+
+                // Apply disappearing message timer update
+                if let ChatContent::DisappearingTimerUpdate { ttl_secs } = &msg.content {
+                    inner.store.set_group_disappearing_ttl(&group_id, *ttl_secs)?;
+                }
+                // Arm disappearing countdown until recipient actually views the chat!
+                if let Some(ttl_secs) = msg.content.expiring_ttl_secs() {
+                    inner.store.record_message_expiration(
+                        &msg.msg_id,
+                        &group_id,
+                        ttl_secs,
+                        None,
+                        Some(&env_hash),
+                    )?;
                 }
 
                 inner.store.upsert_message(&StoredMessage {

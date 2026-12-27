@@ -7,7 +7,7 @@ use iced::Size;
 use serde::{Deserialize, Serialize};
 use silence_protocol::ChatContent;
 use silencecord_bot::{GuildBackend, LedgerServer, LedgerServerConfig, MockGuildBackend};
-use silencecord_client::state::{Message, Modal, Screen};
+use silencecord_client::state::{DisappearingPreset, Message, Modal, Screen};
 use silencecord_qa::media_fixtures;
 use silencecord_qa::{
     make_test_config, temp_dir, AppDriver, DummyAccount, DummyDiscordServer, DummySwarm,
@@ -207,10 +207,13 @@ async fn run_report(out_dir: PathBuf) -> Result<(), String> {
     // Boot sandbox: Dummy Discord + Ledger + Alice & Bob
     let discord = DummyDiscordServer::start().await.map_err(|e| e.to_string())?;
     discord.add_guild("g_off", "silencecord").await;
-    let alice = DummyAccount::preset("alice", &["g_off"]);
+    discord.add_guild("g_comm", "Community Squad").await;
+    let alice = DummyAccount::preset("alice", &["g_off", "g_comm"]);
     let bob = DummyAccount::preset("bob", &["g_off"]);
+    let charlie = DummyAccount::preset("charlie", &["g_comm"]);
     discord.add_account(alice.clone()).await;
     discord.add_account(bob.clone()).await;
+    discord.add_account(charlie.clone()).await;
 
     let backend = Arc::new(MockGuildBackend::new());
     discord.sync_to_mock_ledger(&backend, &[]).await;
@@ -254,10 +257,24 @@ async fn run_report(out_dir: PathBuf) -> Result<(), String> {
     d_alice.click_id("ledger-refresh").await?;
     let ok = d_alice
         .wait_until(Duration::from_secs(10), "ledger loaded", |d| {
-            !d.app.ledger_directories.is_empty()
+            d.app.ledger_directories.len() >= 2
         })
         .await
         .is_ok();
+    if let Some(off) = d_alice
+        .app
+        .ledger_directories
+        .iter()
+        .find(|d| d.guild_id == "g_off")
+        .cloned()
+    {
+        d_alice
+            .dispatch(Message::SelectLedger(silencecord_client::state::LedgerOption {
+                guild_id: off.guild_id,
+                label: format!("{} ({})", off.guild_name, off.members.len()),
+            }))
+            .await?;
+    }
     capture(
         &mut shots,
         &d_alice,
@@ -305,8 +322,11 @@ async fn run_report(out_dir: PathBuf) -> Result<(), String> {
     d_alice.dispatch(Message::SelectDmContact(dm_gid)).await?;
     d_bob.dispatch(Message::SelectDmContact(dm_gid)).await?;
 
-    // 5. Active DM Chat + Image Attachment + Reaction
+    // 5. Active DM Chat + Disappearing Timer + Image Attachment
     let t0 = Instant::now();
+    d_alice
+        .dispatch(Message::SetDisappearingTimer(DisappearingPreset::Mins5))
+        .await?;
     d_alice
         .click_and_type_id("composer-input", "Encrypted hello from SilenceCord QA!", true)
         .await?;
@@ -344,7 +364,7 @@ async fn run_report(out_dir: PathBuf) -> Result<(), String> {
         .app
         .messages
         .iter()
-        .find_map(|m| match &m.msg.content {
+        .find_map(|m| match m.msg.content.unwrap_inner() {
             ChatContent::Text { attachments, .. } => attachments.first().cloned(),
             _ => None,
         })

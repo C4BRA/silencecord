@@ -233,6 +233,58 @@ pub enum ChatContent {
         onion_addr: String,
         profile: Option<DiscordProfile>,
     },
+    DisappearingTimerUpdate {
+        ttl_secs: Option<u64>,
+    },
+    Expiring {
+        ttl_secs: u64,
+        inner: Box<ChatContent>,
+    },
+}
+
+impl ChatContent {
+    /// Returns the inner message content (unwrapping `ChatContent::Expiring` if present).
+    pub fn unwrap_inner(&self) -> &ChatContent {
+        match self {
+            ChatContent::Expiring { inner, .. } => inner.unwrap_inner(),
+            other => other,
+        }
+    }
+
+    /// Returns the disappearing-message TTL in seconds if wrapped in `ChatContent::Expiring`.
+    pub fn expiring_ttl_secs(&self) -> Option<u64> {
+        match self {
+            ChatContent::Expiring { ttl_secs, .. } => Some(*ttl_secs),
+            _ => None,
+        }
+    }
+}
+
+/// Formats a disappearing-message duration compactly (e.g. `30s`, `5m`, `1h`, `24h`, `7d`).
+pub fn format_ttl_label(ttl_secs: u64) -> String {
+    if ttl_secs == 0 {
+        return "0s".into();
+    }
+    if ttl_secs % 86_400 == 0 {
+        let d = ttl_secs / 86_400;
+        if d == 1 {
+            "24h".into()
+        } else {
+            format!("{d}d")
+        }
+    } else if ttl_secs % 3_600 == 0 {
+        format!("{}h", ttl_secs / 3_600)
+    } else if ttl_secs % 60 == 0 {
+        format!("{}m", ttl_secs / 60)
+    } else if ttl_secs >= 86_400 {
+        format!("{}d", (ttl_secs + 86_399) / 86_400)
+    } else if ttl_secs >= 3_600 {
+        format!("{}h", (ttl_secs + 3_599) / 3_600)
+    } else if ttl_secs >= 60 {
+        format!("{}m", (ttl_secs + 59) / 60)
+    } else {
+        format!("{ttl_secs}s")
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
