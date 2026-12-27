@@ -323,6 +323,11 @@ pub enum WirePacket {
         chunk_index: u32,
         data: Option<Vec<u8>>,
     },
+    /// Stream raw encrypted SCMF ciphertext starting at `offset` over a single persistent stream.
+    MediaStreamReq {
+        media_id: [u8; 32],
+        offset: u64,
+    },
     /// Optional local-dev / discovery lookup helper packet (used only if peer sends directly).
     Ping,
     Pong,

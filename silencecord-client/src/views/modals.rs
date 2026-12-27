@@ -696,20 +696,77 @@ fn safety_number_modal(state: &AppState, pk: [u8; 32]) -> Element<'_, Message> {
 
 fn video_player_modal(state: &AppState) -> Element<'_, Message> {
     let Some(vs) = &state.video_state else {
-        return column![
+        let mut col = column![].spacing(12).width(560);
+        let title_text = if let Some(ptr) = &state.active_video_ptr {
+            if state.media_downloads.contains_key(&ptr.media_id) {
+                "Downloading encrypted video over Tor…"
+            } else {
+                "Decrypting & probing video in memory…"
+            }
+        } else {
+            "Decrypting video in memory…"
+        };
+        col = col.push(
             row![
-                text("Decrypting video in memory…").size(16).color(theme::TEXT_PRIMARY),
+                text(title_text).size(16).color(theme::TEXT_PRIMARY),
                 Space::new().width(Length::Fill),
                 button(text("Close").size(12))
                     .padding([6, 12])
                     .style(theme::chip_button)
                     .on_press(Message::CloseModal),
-            ],
-            text("Zero plaintext bytes are written to disk.").size(12).color(theme::TEXT_DIM),
-        ]
-        .spacing(12)
-        .width(560)
-        .into();
+            ]
+            .align_y(Alignment::Center),
+        );
+        if let Some(ptr) = &state.active_video_ptr {
+            if let Some((done, total)) = state.media_downloads.get(&ptr.media_id).copied() {
+                let total_eff = total.max(ptr.ciphertext_size).max(1);
+                let pct = ((done as f64 / total_eff as f64).clamp(0.0, 1.0) * 100.0).round() as u16;
+                let filled = pct.max(1);
+                let remaining = 100u16.saturating_sub(filled);
+                let mut bar = row![
+                    container(Space::new().height(8))
+                        .width(Length::FillPortion(filled))
+                        .style(theme::box_style(theme::ACCENT_EMERALD, None, 4.0)),
+                ];
+                if remaining > 0 {
+                    bar = bar.push(
+                        container(Space::new().height(8))
+                            .width(Length::FillPortion(remaining))
+                            .style(theme::box_style(theme::BG_INPUT, None, 4.0)),
+                    );
+                }
+                col = col.push(bar);
+                col = col.push(
+                    text(format!(
+                        "{:.1} / {:.1} MB ({pct}%) — resumable single Tor stream",
+                        done as f64 / (1024.0 * 1024.0),
+                        total_eff as f64 / (1024.0 * 1024.0),
+                    ))
+                    .size(11)
+                    .color(theme::TEXT_MUTED),
+                );
+            }
+            col = col.push(
+                row![
+                    text("Zero plaintext bytes are written to disk.")
+                        .size(12)
+                        .color(theme::TEXT_DIM),
+                    Space::new().width(Length::Fill),
+                    button(text("Save Decrypted Copy").size(11))
+                        .padding([6, 12])
+                        .style(theme::chip_button)
+                        .on_press(Message::SaveMediaToDisk(ptr.clone())),
+                ]
+                .align_y(Alignment::Center),
+            );
+        } else {
+            col = col.push(
+                text("Zero plaintext bytes are written to disk.")
+                    .size(12)
+                    .color(theme::TEXT_DIM),
+            );
+        }
+        return col.into();
     };
 
     let viewport: Element<'_, Message> = if let Some(handle) = &vs.current_frame {

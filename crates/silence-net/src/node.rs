@@ -99,6 +99,7 @@ pub struct SilenceNode {
     ledger_client: Arc<RwLock<LedgerClient>>,
     ledger_directories: Arc<RwLock<Vec<LedgerGuildDirectory>>>,
     peer_presence: Arc<RwLock<HashMap<[u8; 32], PeerPresenceInfo>>>,
+    media_progress: Arc<RwLock<HashMap<[u8; 32], (Arc<std::sync::atomic::AtomicU64>, u64)>>>,
     official_server_invite: Arc<RwLock<Option<String>>>,
     bot_invite_url: Arc<RwLock<Option<String>>>,
     events_tx: broadcast::Sender<NodeEvent>,
@@ -178,6 +179,23 @@ impl SilenceNode {
         let snap = mls.export_snapshot()?;
         store.save_mls_snapshot(&snap)?;
 
+        // One-time cleanup: mark any orphaned Pending requests for already-connected contacts as Accepted.
+        if let Ok(reqs) = store.list_requests() {
+            for mut req in reqs {
+                if req.status == RequestStatus::Pending
+                    && store
+                        .get_contact(&req.peer_card.pub_identity.ed25519_pub)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                {
+                    req.status = RequestStatus::Accepted;
+                    let _ = store.upsert_request(&req);
+                }
+            }
+        }
+        transport.set_media_blobs_dir(store.blobs_dir().to_path_buf());
+
         let ledger_client = LedgerClient::new(transport.tor_client(), ConnectionLog::new());
         let (events_tx, _) = broadcast::channel(256);
         let node = Arc::new(Self {
@@ -194,6 +212,7 @@ impl SilenceNode {
             ledger_client: Arc::new(RwLock::new(ledger_client)),
             ledger_directories: Arc::new(RwLock::new(Vec::new())),
             peer_presence: Arc::new(RwLock::new(HashMap::new())),
+            media_progress: Arc::new(RwLock::new(HashMap::new())),
             official_server_invite: Arc::new(RwLock::new(initial_official_invite)),
             bot_invite_url: Arc::new(RwLock::new(None)),
             events_tx,
@@ -389,55 +408,72 @@ impl SilenceNode {
         };
 
         let lc = self.ledger_client.read().await.clone();
-        let futs = ledger_addrs.into_iter().map(|addr| {
-            let lc_c = lc.clone();
-            let keys_c = IdentityKeys::from_seed(*keys.seed());
-            let tok_c = token.clone();
-            let card_c = card.clone();
-            async move {
-                lc_c.register(&addr, &keys_c, tok_c, card_c, discoverable)
-                    .await
-            }
-        });
-        let results = join_all(futs).await;
-
-        let mut ok_ledgers = 0usize;
-        let mut total_guilds = 0usize;
+        let delays = [0u64, 5, 15];
         let mut last_err: Option<NetError> = None;
-        for res in results {
-            match res {
-                Ok(LedgerResponse::Registered {
-                    official_server_invite,
-                    bot_invite_url,
-                    guild_count,
-                    ..
-                }) => {
-                    ok_ledgers += 1;
-                    total_guilds += guild_count;
-                    if official_server_invite.is_some() {
-                        *self.official_server_invite.write().await = official_server_invite;
-                    }
-                    if bot_invite_url.is_some() {
-                        *self.bot_invite_url.write().await = bot_invite_url;
-                    }
+
+        for (attempt, delay_secs) in delays.iter().enumerate() {
+            if *delay_secs > 0 {
+                tokio::time::sleep(std::time::Duration::from_secs(*delay_secs)).await;
+            }
+            let futs = ledger_addrs.iter().map(|addr| {
+                let lc_c = lc.clone();
+                let addr_c = addr.clone();
+                let keys_c = IdentityKeys::from_seed(*keys.seed());
+                let tok_c = token.clone();
+                let card_c = card.clone();
+                async move {
+                    lc_c.register(&addr_c, &keys_c, tok_c, card_c, discoverable)
+                        .await
                 }
-                Ok(LedgerResponse::Error(e)) => last_err = Some(NetError::Transport(e)),
-                Ok(other) => {
-                    last_err = Some(NetError::Transport(format!("unexpected ledger reply: {other:?}")));
+            });
+            let results = join_all(futs).await;
+
+            let mut ok_ledgers = 0usize;
+            let mut total_guilds = 0usize;
+            for res in results {
+                match res {
+                    Ok(LedgerResponse::Registered {
+                        official_server_invite,
+                        bot_invite_url,
+                        guild_count,
+                        ..
+                    }) => {
+                        ok_ledgers += 1;
+                        total_guilds += guild_count;
+                        if official_server_invite.is_some() {
+                            *self.official_server_invite.write().await = official_server_invite;
+                        }
+                        if bot_invite_url.is_some() {
+                            *self.bot_invite_url.write().await = bot_invite_url;
+                        }
+                    }
+                    Ok(LedgerResponse::Error(e)) => last_err = Some(NetError::Transport(e)),
+                    Ok(other) => {
+                        last_err = Some(NetError::Transport(format!(
+                            "unexpected ledger reply: {other:?}"
+                        )));
+                    }
+                    Err(e) => last_err = Some(e),
                 }
-                Err(e) => last_err = Some(e),
+            }
+
+            if ok_ledgers > 0 {
+                let _ = self.events_tx.send(NodeEvent::Toast(format!(
+                    "Synced with {ok_ledgers} ledger bot(s) ({total_guilds} server(s))"
+                )));
+                let _ = self.refresh_ledger_directory().await;
+                return Ok(());
+            }
+            if attempt + 1 < delays.len() {
+                tracing::info!(
+                    "Ledger registration attempt {} failed; retrying in {}s",
+                    attempt + 1,
+                    delays[attempt + 1]
+                );
             }
         }
 
-        if ok_ledgers > 0 {
-            let _ = self.events_tx.send(NodeEvent::Toast(format!(
-                "Synced with {ok_ledgers} ledger bot(s) ({total_guilds} server(s))"
-            )));
-            let _ = self.refresh_ledger_directory().await;
-            Ok(())
-        } else {
-            Err(last_err.unwrap_or_else(|| NetError::Transport("No ledger responded".into())))
-        }
+        Err(last_err.unwrap_or_else(|| NetError::Transport("No ledger responded".into())))
     }
 
     pub async fn dev_register_with_mock_ledger(
@@ -825,9 +861,35 @@ impl SilenceNode {
             if target_id == my_pub {
                 return Err(NetError::InvalidState("Cannot start a chat with yourself".into()));
             }
+            if inner.store.get_contact(&target_id.ed25519_pub)?.is_some() {
+                return Err(NetError::InvalidState(
+                    "You are already connected with this contact — open their DM!".into(),
+                ));
+            }
+            let existing_reqs = inner.store.list_requests()?;
+            if existing_reqs.iter().any(|r| {
+                r.peer_card.pub_identity == target_id
+                    && r.direction == RequestDirection::Incoming
+                    && r.status == RequestStatus::Pending
+            }) {
+                return Err(NetError::InvalidState(
+                    "This contact already sent you a pending request — click Accept in Requests!"
+                        .into(),
+                ));
+            }
+            let existing_outgoing = existing_reqs.into_iter().find(|r| {
+                r.peer_card.pub_identity == target_id
+                    && r.direction == RequestDirection::Outgoing
+                    && r.status == RequestStatus::Pending
+            });
             let sender_card = inner.build_card(&self.transport.my_address())?;
-            let mut request_id = [0u8; 16];
-            getrandom::fill(&mut request_id).map_err(|e| NetError::Transport(e.to_string()))?;
+            let request_id = if let Some(prev) = existing_outgoing {
+                prev.request_id
+            } else {
+                let mut id = [0u8; 16];
+                getrandom::fill(&mut id).map_err(|e| NetError::Transport(e.to_string()))?;
+                id
+            };
             let req = HandshakeRequest {
                 request_id,
                 sender_card: sender_card.clone(),
@@ -934,6 +996,15 @@ impl SilenceNode {
 
             req.status = RequestStatus::Accepted;
             inner.store.upsert_request(&req)?;
+            // Mark ALL other pending requests (incoming or outgoing) for this same peer as Accepted.
+            for mut other in inner.store.list_requests()? {
+                if other.status == RequestStatus::Pending
+                    && other.peer_card.pub_identity == req.peer_card.pub_identity
+                {
+                    other.status = RequestStatus::Accepted;
+                    let _ = inner.store.upsert_request(&other);
+                }
+            }
 
             let acceptor_card = inner.build_card(&self.transport.my_address())?;
             let acc = HandshakeAccept {
@@ -1343,7 +1414,18 @@ impl SilenceNode {
         .await
     }
 
+    pub async fn active_media_downloads(&self) -> HashMap<[u8; 32], (u64, u64)> {
+        use std::sync::atomic::Ordering;
+        self.media_progress
+            .read()
+            .await
+            .iter()
+            .map(|(id, (done, total))| (*id, (done.load(Ordering::Relaxed), *total)))
+            .collect()
+    }
+
     pub async fn download_media(&self, ptr: &MediaPointer) -> Result<Vec<u8>> {
+        use std::sync::atomic::{AtomicU64, Ordering};
         if let Some(local) = self.load_media_blob(&ptr.media_id).await? {
             return Ok(local);
         }
@@ -1353,48 +1435,143 @@ impl SilenceNode {
             return Ok(inline.clone());
         }
 
-        // Stream encrypted SCMF chunks from any available peer seeder over Tor/LocalTcp.
-        let num_chunks = if ptr.plaintext_size == 0 {
-            1
-        } else {
-            ptr.plaintext_size.div_ceil(ptr.chunk_size as u64) as u32
+        let (final_path, part_path) = {
+            let inner = self.inner.lock().await;
+            let fp = inner.store.media_blob_path(&ptr.media_id);
+            let pp = inner
+                .store
+                .blobs_dir()
+                .join(format!("{}.scmf.part", hex::encode(ptr.media_id)));
+            (fp, pp)
         };
+
+        let initial_offset = std::fs::metadata(&part_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let initial_offset = if initial_offset > ptr.ciphertext_size {
+            let _ = std::fs::remove_file(&part_path);
+            0
+        } else {
+            initial_offset
+        };
+
+        let progress = Arc::new(AtomicU64::new(initial_offset));
+        self.media_progress
+            .write()
+            .await
+            .insert(ptr.media_id, (Arc::clone(&progress), ptr.ciphertext_size));
 
         let my_addr = self.transport.my_address();
         let mut seeders = ptr.seeder_onions.clone();
         seeders.retain(|s| s != &my_addr);
 
-        for seeder in seeders {
-            let mut full = Vec::with_capacity(ptr.ciphertext_size as usize);
-            let mut ok = true;
-            for chunk_index in 0..num_chunks {
-                let req = WirePacket::MediaChunkReq {
-                    media_id: ptr.media_id,
-                    chunk_index,
-                    chunk_size: ptr.chunk_size,
-                };
-                match self.transport.request_packet(&seeder, &req).await {
-                    Ok(Some(WirePacket::MediaChunkResp {
-                        data: Some(bytes), ..
-                    })) => {
-                        full.extend_from_slice(&bytes);
+        let mut downloaded_ok = initial_offset == ptr.ciphertext_size && ptr.ciphertext_size > 0;
+        let mut streaming_unsupported = false;
+
+        if !downloaded_ok {
+            'seeder_loop: for seeder in &seeders {
+                for attempt in 0..3 {
+                    let current_offset = std::fs::metadata(&part_path)
+                        .map(|m| m.len())
+                        .unwrap_or(0);
+                    if current_offset == ptr.ciphertext_size && ptr.ciphertext_size > 0 {
+                        downloaded_ok = true;
+                        break 'seeder_loop;
                     }
-                    _ => {
-                        ok = false;
-                        break;
+                    match self
+                        .transport
+                        .stream_media_to_file(
+                            seeder,
+                            ptr.media_id,
+                            current_offset,
+                            &part_path,
+                            Arc::clone(&progress),
+                        )
+                        .await
+                    {
+                        Ok(total) if total == ptr.ciphertext_size => {
+                            progress.store(total, Ordering::Relaxed);
+                            downloaded_ok = true;
+                            break 'seeder_loop;
+                        }
+                        Ok(_) => {
+                            let _ = std::fs::remove_file(&part_path);
+                        }
+                        Err(NetError::Transport(ref msg)) if msg == "streaming unsupported" => {
+                            streaming_unsupported = true;
+                            break 'seeder_loop;
+                        }
+                        Err(_) => {
+                            if attempt < 2 {
+                                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                            }
+                        }
                     }
-                }
-            }
-            if ok && full.len() as u64 == ptr.ciphertext_size {
-                // Verify authenticity before storing encrypted blob on disk
-                let verify = DecryptingReader::new(std::io::Cursor::new(&full), &ptr.file_key);
-                if verify.is_ok() {
-                    let inner = self.inner.lock().await;
-                    inner.store.save_media_blob(ptr, &full)?;
-                    return Ok(full);
                 }
             }
         }
+
+        if downloaded_ok {
+            let verify_ok = std::fs::File::open(&part_path)
+                .ok()
+                .and_then(|f| DecryptingReader::new(f, &ptr.file_key).ok())
+                .is_some();
+            if verify_ok {
+                let _ = std::fs::rename(&part_path, &final_path);
+                {
+                    let inner = self.inner.lock().await;
+                    let _ = inner.store.register_existing_media_blob(ptr, &final_path);
+                }
+                self.media_progress.write().await.remove(&ptr.media_id);
+                return Ok(std::fs::read(&final_path)?);
+            } else {
+                let _ = std::fs::remove_file(&part_path);
+            }
+        }
+
+        // Legacy fallback only when transport explicitly reports streaming is unsupported.
+        if streaming_unsupported {
+            let num_chunks = if ptr.plaintext_size == 0 {
+                1
+            } else {
+                ptr.plaintext_size.div_ceil(ptr.chunk_size as u64) as u32
+            };
+            for seeder in seeders {
+                let mut full = Vec::with_capacity(ptr.ciphertext_size as usize);
+                let mut ok = true;
+                for chunk_index in 0..num_chunks {
+                    let req = WirePacket::MediaChunkReq {
+                        media_id: ptr.media_id,
+                        chunk_index,
+                        chunk_size: ptr.chunk_size,
+                    };
+                    match self.transport.request_packet(&seeder, &req).await {
+                        Ok(Some(WirePacket::MediaChunkResp {
+                            data: Some(bytes), ..
+                        })) => {
+                            full.extend_from_slice(&bytes);
+                            progress.store(full.len() as u64, Ordering::Relaxed);
+                        }
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok && full.len() as u64 == ptr.ciphertext_size {
+                    let verify = DecryptingReader::new(std::io::Cursor::new(&full), &ptr.file_key);
+                    if verify.is_ok() {
+                        let inner = self.inner.lock().await;
+                        inner.store.save_media_blob(ptr, &full)?;
+                        drop(inner);
+                        self.media_progress.write().await.remove(&ptr.media_id);
+                        return Ok(full);
+                    }
+                }
+            }
+        }
+
+        self.media_progress.write().await.remove(&ptr.media_id);
         Err(NetError::NotFound(
             "No online peer currently seeding this encrypted file".into(),
         ))
@@ -1552,7 +1729,10 @@ impl SilenceNode {
                     data,
                 })
             }
-            WirePacket::MediaChunkResp { .. } | WirePacket::Pong | WirePacket::PresencePong { .. } => None,
+            WirePacket::MediaChunkResp { .. }
+            | WirePacket::MediaStreamReq { .. }
+            | WirePacket::Pong
+            | WirePacket::PresencePong { .. } => None,
             WirePacket::PresencePing {
                 sender_pubkey,
                 timestamp_ms,
@@ -1609,26 +1789,25 @@ impl SilenceNode {
         chunk_index: u32,
         chunk_size: u32,
     ) -> Option<Vec<u8>> {
-        let bytes = self
-            .inner
-            .lock()
-            .await
-            .store
-            .load_media_blob_bytes(media_id)
-            .ok()??;
-        let stride = chunk_size as usize + 16; // XChaCha20-Poly1305 tag
-        let header_len = 33usize;
-        if chunk_index == 0 {
-            let end = (header_len + stride).min(bytes.len());
-            Some(bytes[..end].to_vec())
+        use std::io::{Read, Seek, SeekFrom};
+        let path = self.inner.lock().await.store.media_blob_path(media_id);
+        let mut file = std::fs::File::open(path).ok()?;
+        let file_len = file.metadata().ok()?.len();
+        let stride = chunk_size as u64 + 16; // XChaCha20-Poly1305 tag
+        let header_len = 33u64;
+        let (start, end) = if chunk_index == 0 {
+            (0u64, (header_len + stride).min(file_len))
         } else {
-            let start = header_len + (chunk_index as usize) * stride;
-            if start >= bytes.len() {
+            let s = header_len + (chunk_index as u64) * stride;
+            if s >= file_len {
                 return None;
             }
-            let end = (start + stride).min(bytes.len());
-            Some(bytes[start..end].to_vec())
-        }
+            (s, (s + stride).min(file_len))
+        };
+        file.seek(SeekFrom::Start(start)).ok()?;
+        let mut buf = vec![0u8; (end - start) as usize];
+        file.read_exact(&mut buf).ok()?;
+        Some(buf)
     }
 
     async fn process_handshake_req(&self, sealed: &[u8]) -> Result<()> {
@@ -1637,7 +1816,27 @@ impl SilenceNode {
         let req: HandshakeRequest = unpack_payload(&plain)?;
         req.sender_card.verify()?;
 
-        // Check if peer is already blocked
+        // Already connected contact: update address/profile if changed and skip creating any request.
+        if let Some(mut contact) = inner
+            .store
+            .get_contact(&req.sender_card.pub_identity.ed25519_pub)?
+        {
+            let mut changed = false;
+            if contact.onion_addr != req.sender_card.onion_addr {
+                contact.onion_addr = req.sender_card.onion_addr;
+                changed = true;
+            }
+            if req.sender_card.profile.is_some() && contact.profile != req.sender_card.profile {
+                contact.profile = req.sender_card.profile;
+                changed = true;
+            }
+            if changed {
+                let _ = inner.store.upsert_contact(&contact);
+            }
+            return Ok(());
+        }
+
+        // Check if peer is blocked or already has a pending incoming request.
         let existing = inner.store.list_requests()?;
         if existing.iter().any(|r| {
             r.peer_card.pub_identity == req.sender_card.pub_identity
@@ -1646,15 +1845,26 @@ impl SilenceNode {
             return Ok(());
         }
 
-        let rec = HandshakeRequestRecord {
-            request_id: req.request_id,
-            direction: RequestDirection::Incoming,
-            status: RequestStatus::Pending,
-            peer_card: req.sender_card,
-            intro_message: req.intro_message,
-            created_at_ms: current_timestamp_ms(),
-        };
-        inner.store.upsert_request(&rec)?;
+        if let Some(mut prev) = existing.into_iter().find(|r| {
+            r.peer_card.pub_identity == req.sender_card.pub_identity
+                && r.direction == RequestDirection::Incoming
+                && r.status == RequestStatus::Pending
+        }) {
+            prev.peer_card = req.sender_card;
+            prev.intro_message = req.intro_message;
+            prev.created_at_ms = current_timestamp_ms();
+            inner.store.upsert_request(&prev)?;
+        } else {
+            let rec = HandshakeRequestRecord {
+                request_id: req.request_id,
+                direction: RequestDirection::Incoming,
+                status: RequestStatus::Pending,
+                peer_card: req.sender_card,
+                intro_message: req.intro_message,
+                created_at_ms: current_timestamp_ms(),
+            };
+            inner.store.upsert_request(&rec)?;
+        }
         drop(inner);
         let _ = self.events_tx.send(NodeEvent::NewRequest);
         Ok(())
@@ -1709,6 +1919,15 @@ impl SilenceNode {
         if let Some(mut req) = inner.store.get_request(&acc.request_id)? {
             req.status = RequestStatus::Accepted;
             inner.store.upsert_request(&req)?;
+        }
+        // Mark ALL pending requests for this peer as Accepted to prevent orphaned duplicates.
+        for mut other in inner.store.list_requests()? {
+            if other.status == RequestStatus::Pending
+                && other.peer_card.pub_identity == contact.pub_identity
+            {
+                other.status = RequestStatus::Accepted;
+                let _ = inner.store.upsert_request(&other);
+            }
         }
         drop(inner);
         let _ = self.events_tx.send(NodeEvent::StateChanged);
@@ -2141,5 +2360,99 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir_a);
         let _ = std::fs::remove_dir_all(dir_b);
         let _ = std::fs::remove_dir_all(dir_c);
+    }
+
+    #[tokio::test]
+    async fn duplicate_handshake_requests_deduplicated_and_cleaned_up() {
+        let (alice, dir_a) = spawn_peer("dup-alice").await;
+        let (bob, dir_b) = spawn_peer("dup-bob").await;
+
+        let bob_uri = bob.my_contact_uri().await.unwrap();
+        // Send twice before Bob accepts.
+        alice.start_handshake_by_uri(&bob_uri, "First try").await.unwrap();
+        alice.start_handshake_by_uri(&bob_uri, "Second try").await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+        let bob_pending: Vec<_> = bob
+            .list_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.status == RequestStatus::Pending)
+            .collect();
+        assert_eq!(bob_pending.len(), 1, "Bob must only see 1 deduplicated request");
+        assert_eq!(bob_pending[0].intro_message, "Second try");
+
+        let alice_pending: Vec<_> = alice
+            .list_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.status == RequestStatus::Pending)
+            .collect();
+        assert_eq!(alice_pending.len(), 1, "Alice must reuse outgoing request");
+
+        // Accepting clears pending requests on both sides, and later sends are rejected cleanly.
+        let _dm = bob.accept_handshake(&bob_pending[0].request_id).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+        assert!(bob
+            .list_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.status != RequestStatus::Pending));
+        assert!(alice
+            .list_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.status != RequestStatus::Pending));
+        assert!(alice.start_handshake_by_uri(&bob_uri, "Too late").await.is_err());
+
+        let _ = std::fs::remove_dir_all(dir_a);
+        let _ = std::fs::remove_dir_all(dir_b);
+    }
+
+    #[tokio::test]
+    async fn media_stream_resumes_from_partial_file() {
+        let (alice, dir_a) = spawn_peer("res-alice").await;
+        let (bob, dir_b) = spawn_peer("res-bob").await;
+
+        let bob_uri = bob.my_contact_uri().await.unwrap();
+        alice.start_handshake_by_uri(&bob_uri, "hi").await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let rid = bob.list_requests().await.unwrap()[0].request_id;
+        let dm = bob.accept_handshake(&rid).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        let path = dir_a.join("big.bin");
+        let original: Vec<u8> = (0..180_000u32).map(|i| (i % 251) as u8).collect();
+        tokio::fs::write(&path, &original).await.unwrap();
+        let sent = alice.send_file_attachment(&dm, &path, "resumable").await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let ptr = match sent.msg.content {
+            ChatContent::Text { attachments, .. } => attachments[0].clone(),
+            _ => panic!("expected attachment"),
+        };
+        let alice_ct = alice.load_media_blob(&ptr.media_id).await.unwrap().unwrap();
+        // Seed a partial `.scmf.part` file on Bob containing the first 50,000 bytes.
+        let part_path = dir_b
+            .join("encrypted_blobs")
+            .join(format!("{}.scmf.part", hex::encode(ptr.media_id)));
+        std::fs::write(&part_path, &alice_ct[..50_000]).unwrap();
+
+        let full_ct = bob.download_media(&ptr).await.unwrap();
+        assert_eq!(full_ct, alice_ct);
+        assert!(!part_path.exists());
+        let plain = DecryptingReader::new(Cursor::new(&full_ct), &ptr.file_key)
+            .unwrap()
+            .read_all()
+            .unwrap();
+        assert_eq!(plain, original);
+
+        let _ = std::fs::remove_dir_all(dir_a);
+        let _ = std::fs::remove_dir_all(dir_b);
     }
 }

@@ -1,5 +1,6 @@
 use std::io::{Cursor, Read, Seek, Write};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 
 use silence_crypto::DecryptingReader;
 
@@ -16,7 +17,7 @@ pub struct RgbaFrame {
 /// Decrypted video bytes are NEVER written to disk — they are streamed via `DecryptingReader`
 /// directly into an `ffmpeg` subprocess stdin pipe (`pipe:0`) and read back as raw RGBA frames.
 pub struct InMemoryVideoPlayer {
-    encrypted_scmf: Vec<u8>,
+    encrypted_scmf: Arc<[u8]>,
     file_key: [u8; 32],
     pub width: u32,
     pub height: u32,
@@ -38,7 +39,7 @@ impl InMemoryVideoPlayer {
         let (width, height, duration_ms) = probe_via_stdin(&encrypted_scmf, &file_key)
             .unwrap_or((320, 180, 0));
         Ok(Self {
-            encrypted_scmf,
+            encrypted_scmf: Arc::from(encrypted_scmf),
             file_key,
             width,
             height,
@@ -101,7 +102,7 @@ impl InMemoryVideoPlayer {
             .stdin
             .take()
             .ok_or_else(|| MediaError::Video("failed to open ffmpeg stdin".into()))?;
-        let mut reader = DecryptingReader::new(Cursor::new(self.encrypted_scmf.clone()), &self.file_key)?;
+        let mut reader = DecryptingReader::new(Cursor::new(Arc::clone(&self.encrypted_scmf)), &self.file_key)?;
 
         let writer_handle = std::thread::spawn(move || {
             let mut buf = [0u8; 32768];

@@ -123,6 +123,15 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
                     .padding([10, 18])
                     .style(theme::chip_button)
                     .on_press(Message::QuitApp),
+                if state.update_retry_count > 1 {
+                    Element::from(
+                        text(format!("Attempt #{}", state.update_retry_count))
+                            .size(11)
+                            .color(theme::TEXT_DIM),
+                    )
+                } else {
+                    Space::new().width(0).into()
+                },
             ]
             .spacing(10)
             .align_y(Alignment::Center),

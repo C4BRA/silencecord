@@ -97,6 +97,127 @@ pub trait Transport: Send + Sync {
     fn tor_client(&self) -> Option<std::sync::Arc<arti_client::TorClient<tor_rtcompat::PreferredRuntime>>> {
         None
     }
+    fn set_media_blobs_dir(&self, _dir: std::path::PathBuf) {}
+    async fn stream_media_to_file(
+        &self,
+        _target_addr: &str,
+        _media_id: [u8; 32],
+        _offset: u64,
+        _dest_path: &std::path::Path,
+        _progress: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    ) -> Result<u64> {
+        Err(NetError::Transport("streaming unsupported".into()))
+    }
+}
+
+pub const MEDIA_STREAM_CHUNK_SIZE: usize = 256 * 1024;
+
+/// Streams raw encrypted SCMF ciphertext from `<blobs_dir>/<hex(media_id)>.scmf` starting at
+/// `offset` over a single persistent stream with zero full-file RAM buffering.
+pub async fn serve_media_stream<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    blobs_dir: Option<std::path::PathBuf>,
+    media_id: [u8; 32],
+    offset: u64,
+) -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+    let Some(dir) = blobs_dir else {
+        writer.write_all(&0u64.to_be_bytes()).await?;
+        writer.flush().await?;
+        return Ok(());
+    };
+    let path = dir.join(format!("{}.scmf", hex::encode(media_id)));
+    let Ok(meta) = tokio::fs::metadata(&path).await else {
+        writer.write_all(&0u64.to_be_bytes()).await?;
+        writer.flush().await?;
+        return Ok(());
+    };
+    let file_len = meta.len();
+    if offset > file_len || file_len == 0 {
+        writer.write_all(&0u64.to_be_bytes()).await?;
+        writer.flush().await?;
+        return Ok(());
+    }
+    let remaining = file_len - offset;
+    writer.write_all(&remaining.to_be_bytes()).await?;
+    writer.flush().await?;
+    if remaining == 0 {
+        return Ok(());
+    }
+    let mut file = tokio::fs::File::open(&path).await?;
+    if offset > 0 {
+        file.seek(std::io::SeekFrom::Start(offset)).await?;
+    }
+    let mut buf = vec![0u8; MEDIA_STREAM_CHUNK_SIZE];
+    let mut left = remaining;
+    while left > 0 {
+        let to_read = (buf.len() as u64).min(left) as usize;
+        let n = file.read(&mut buf[..to_read]).await?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n]).await?;
+        left -= n as u64;
+    }
+    writer.flush().await?;
+    Ok(())
+}
+
+/// Receives raw encrypted SCMF ciphertext starting at `offset` directly into `dest_path`,
+/// updating `progress` after every chunk and enforcing a 60s inactivity timeout per read.
+pub async fn receive_media_stream<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    dest_path: &std::path::Path,
+    offset: u64,
+    progress: std::sync::Arc<std::sync::atomic::AtomicU64>,
+) -> Result<u64> {
+    use std::sync::atomic::Ordering;
+    use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+    let mut len_buf = [0u8; 8];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        reader.read_exact(&mut len_buf),
+    )
+    .await
+    .map_err(|_| NetError::Transport("media stream header timeout".into()))??;
+    let remaining = u64::from_be_bytes(len_buf);
+    if remaining == 0 {
+        return Err(NetError::NotFound("peer does not have requested media blob".into()));
+    }
+
+    let mut file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(offset == 0)
+        .open(dest_path)
+        .await?;
+    if offset > 0 {
+        file.seek(std::io::SeekFrom::Start(offset)).await?;
+    }
+    let mut buf = vec![0u8; MEDIA_STREAM_CHUNK_SIZE];
+    let mut written = 0u64;
+    progress.store(offset, Ordering::Relaxed);
+    while written < remaining {
+        let to_read = (buf.len() as u64).min(remaining - written) as usize;
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            reader.read(&mut buf[..to_read]),
+        )
+        .await
+        .map_err(|_| NetError::Transport("media stream stalled (60s inactivity)".into()))??;
+        if n == 0 {
+            return Err(NetError::Transport(format!(
+                "media stream closed early ({} / {} bytes)",
+                offset + written,
+                offset + remaining
+            )));
+        }
+        file.write_all(&buf[..n]).await?;
+        written += n as u64;
+        progress.store(offset + written, Ordering::Relaxed);
+    }
+    file.flush().await?;
+    Ok(offset + written)
 }
 
 pub async fn write_framed_packet<W: tokio::io::AsyncWrite + Unpin>(

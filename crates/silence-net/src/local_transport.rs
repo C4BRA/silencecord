@@ -1,4 +1,4 @@
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use silence_protocol::WirePacket;
@@ -13,6 +13,7 @@ type IncomingItem = (WirePacket, Option<oneshot::Sender<WirePacket>>);
 /// and `--dev-transport local` side-by-side development.
 pub struct LocalTcpTransport {
     addr: String,
+    blobs_dir: Arc<std::sync::RwLock<Option<std::path::PathBuf>>>,
     incoming_rx: Mutex<Option<mpsc::UnboundedReceiver<IncomingItem>>>,
 }
 
@@ -22,6 +23,9 @@ impl LocalTcpTransport {
         let local_addr = listener.local_addr()?;
         let addr = format!("127.0.0.1:{}", local_addr.port());
         let (tx, rx) = mpsc::unbounded_channel::<IncomingItem>();
+        let blobs_dir: Arc<std::sync::RwLock<Option<std::path::PathBuf>>> =
+            Arc::new(std::sync::RwLock::new(None));
+        let blobs_in = Arc::clone(&blobs_dir);
 
         tokio::spawn(async move {
             loop {
@@ -29,8 +33,15 @@ impl LocalTcpTransport {
                     break;
                 };
                 let tx_c = tx.clone();
+                let blobs_c = Arc::clone(&blobs_in);
                 tokio::spawn(async move {
                     if let Ok(pkt) = read_framed_packet(&mut stream).await {
+                        if let WirePacket::MediaStreamReq { media_id, offset } = pkt {
+                            let dir = blobs_c.read().ok().and_then(|g| g.clone());
+                            let _ =
+                                crate::serve_media_stream(&mut stream, dir, media_id, offset).await;
+                            return;
+                        }
                         let wants_reply = matches!(
                             pkt,
                             WirePacket::DagSyncReq { .. }
@@ -61,6 +72,7 @@ impl LocalTcpTransport {
 
         Ok(Self {
             addr,
+            blobs_dir,
             incoming_rx: Mutex::new(Some(rx)),
         })
     }
@@ -109,5 +121,30 @@ impl Transport for LocalTcpTransport {
 
     fn take_incoming(&self) -> Option<mpsc::UnboundedReceiver<IncomingItem>> {
         self.incoming_rx.lock().ok()?.take()
+    }
+
+    fn set_media_blobs_dir(&self, dir: std::path::PathBuf) {
+        if let Ok(mut guard) = self.blobs_dir.write() {
+            *guard = Some(dir);
+        }
+    }
+
+    async fn stream_media_to_file(
+        &self,
+        target_addr: &str,
+        media_id: [u8; 32],
+        offset: u64,
+        dest_path: &std::path::Path,
+        progress: Arc<std::sync::atomic::AtomicU64>,
+    ) -> Result<u64> {
+        let mut stream = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            TcpStream::connect(target_addr),
+        )
+        .await
+        .map_err(|_| NetError::Transport(format!("connect timeout: {target_addr}")))??;
+        let req = WirePacket::MediaStreamReq { media_id, offset };
+        write_framed_packet(&mut stream, &req).await?;
+        crate::receive_media_stream(&mut stream, dest_path, offset, progress).await
     }
 }

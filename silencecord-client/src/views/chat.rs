@@ -377,6 +377,26 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     .into()
 }
 
+fn download_pill<'a>(state: &'a AppState, ptr: &MediaPointer) -> Option<Element<'a, Message>> {
+    let (done, total) = state.media_downloads.get(&ptr.media_id).copied()?;
+    let total_eff = total.max(ptr.ciphertext_size).max(1);
+    let pct = ((done as f64 / total_eff as f64).clamp(0.0, 1.0) * 100.0).round() as u16;
+    Some(
+        container(
+            text(format!(
+                "Downloading {:.1} / {:.1} MB ({pct}%)…",
+                done as f64 / (1024.0 * 1024.0),
+                total_eff as f64 / (1024.0 * 1024.0),
+            ))
+            .size(10)
+            .color(theme::ACCENT_EMERALD),
+        )
+        .padding([3, 8])
+        .style(theme::box_style(theme::BG_INPUT, Some(theme::ACCENT_EMERALD), 6.0))
+        .into(),
+    )
+}
+
 fn attachment_card<'a>(state: &'a AppState, ptr: &'a MediaPointer) -> Element<'a, Message> {
     let size_label = format_bytes(ptr.plaintext_size);
 
@@ -429,21 +449,27 @@ fn attachment_card<'a>(state: &'a AppState, ptr: &'a MediaPointer) -> Element<'a
             text("Encrypted image").size(12).color(theme::TEXT_MUTED).into()
         };
         return container(
-            column![
-                preview,
-                row![
-                    text(format!("{} · {size_label}", ptr.filename))
-                        .size(11)
-                        .color(theme::TEXT_MUTED),
-                    button(text("Decrypt & View").size(11))
-                        .padding([5, 10])
-                        .style(theme::primary_button)
-                        .on_press(Message::DownloadMedia(ptr.clone())),
+            {
+                let mut c = column![
+                    preview,
+                    row![
+                        text(format!("{} · {size_label}", ptr.filename))
+                            .size(11)
+                            .color(theme::TEXT_MUTED),
+                        button(text("Decrypt & View").size(11))
+                            .padding([5, 10])
+                            .style(theme::primary_button)
+                            .on_press(Message::DownloadMedia(ptr.clone())),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
                 ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-            ]
-            .spacing(6),
+                .spacing(6);
+                if let Some(pill) = download_pill(state, ptr) {
+                    c = c.push(pill);
+                }
+                c
+            },
         )
         .padding(10)
         .style(theme::box_style(theme::BG_CARD, Some(theme::BORDER_SUBTLE), 8.0))
@@ -478,6 +504,9 @@ fn attachment_card<'a>(state: &'a AppState, ptr: &'a MediaPointer) -> Element<'a
             .spacing(8)
             .align_y(Alignment::Center),
         );
+        if let Some(pill) = download_pill(state, ptr) {
+            vcol = vcol.push(pill);
+        }
         return container(vcol)
             .padding(10)
             .max_width(480)
@@ -486,7 +515,7 @@ fn attachment_card<'a>(state: &'a AppState, ptr: &'a MediaPointer) -> Element<'a
     }
 
     // Generic arbitrary encrypted file
-    container(
+    let mut fcol = column![
         row![
             column![
                 text(format!("📄 {}", ptr.filename))
@@ -504,7 +533,12 @@ fn attachment_card<'a>(state: &'a AppState, ptr: &'a MediaPointer) -> Element<'a
                 .on_press(Message::SaveMediaToDisk(ptr.clone())),
         ]
         .align_y(Alignment::Center),
-    )
+    ]
+    .spacing(6);
+    if let Some(pill) = download_pill(state, ptr) {
+        fcol = fcol.push(pill);
+    }
+    container(fcol)
     .padding(12)
     .style(theme::box_style(theme::BG_CARD, Some(theme::BORDER_SUBTLE), 8.0))
     .into()

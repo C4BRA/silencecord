@@ -29,6 +29,7 @@ pub struct ArtiTorTransport {
     onion_addr: String,
     status: Arc<RwLock<NetStatus>>,
     conn_log: ConnectionLog,
+    blobs_dir: Arc<std::sync::RwLock<Option<std::path::PathBuf>>>,
     incoming_rx: Mutex<Option<mpsc::UnboundedReceiver<IncomingItem>>>,
 }
 
@@ -240,17 +241,38 @@ impl ArtiTorTransport {
         *live_status.write().await = shielded;
 
         let (tx, rx) = mpsc::unbounded_channel::<IncomingItem>();
+        let blobs_dir: Arc<std::sync::RwLock<Option<std::path::PathBuf>>> =
+            Arc::new(std::sync::RwLock::new(None));
+        let blobs_in = Arc::clone(&blobs_dir);
         let log_in = conn_log.clone();
         tokio::spawn(async move {
             let mut stream_reqs = handle_rend_requests(rend_requests);
             while let Some(stream_req) = stream_reqs.next().await {
                 let tx_c = tx.clone();
+                let blobs_c = Arc::clone(&blobs_in);
                 let log_req = log_in.clone();
                 tokio::spawn(async move {
                     match stream_req.accept(Connected::new_empty()).await {
                         Ok(mut data_stream) => {
                             log_req.info("Onion", "Accepted incoming peer stream");
                             if let Ok(pkt) = read_framed_packet(&mut data_stream).await {
+                                if let WirePacket::MediaStreamReq { media_id, offset } = pkt {
+                                    let dir = blobs_c.read().ok().and_then(|g| g.clone());
+                                    if let Err(e) = crate::serve_media_stream(
+                                        &mut data_stream,
+                                        dir,
+                                        media_id,
+                                        offset,
+                                    )
+                                    .await
+                                    {
+                                        log_req.warn(
+                                            "Media",
+                                            format!("Media stream serve error: {e}"),
+                                        );
+                                    }
+                                    return;
+                                }
                                 let wants_reply = matches!(
                                     pkt,
                                     WirePacket::DagSyncReq { .. }
@@ -288,6 +310,7 @@ impl ArtiTorTransport {
             onion_addr,
             status: live_status,
             conn_log,
+            blobs_dir,
             incoming_rx: Mutex::new(Some(rx)),
         })
     }
@@ -376,6 +399,35 @@ impl Transport for ArtiTorTransport {
 
     fn tor_client(&self) -> Option<Arc<TorClient<PreferredRuntime>>> {
         Some(self.clone_client())
+    }
+
+    fn set_media_blobs_dir(&self, dir: std::path::PathBuf) {
+        if let Ok(mut guard) = self.blobs_dir.write() {
+            *guard = Some(dir);
+        }
+    }
+
+    async fn stream_media_to_file(
+        &self,
+        target_addr: &str,
+        media_id: [u8; 32],
+        offset: u64,
+        dest_path: &std::path::Path,
+        progress: Arc<std::sync::atomic::AtomicU64>,
+    ) -> Result<u64> {
+        let mut stream = tokio::time::timeout(
+            std::time::Duration::from_secs(45),
+            self.connect_stream(target_addr),
+        )
+        .await
+        .map_err(|_| {
+            let msg = format!("Tor media connect timeout: {target_addr}");
+            self.conn_log.warn("Tor", &msg);
+            NetError::Tor(msg)
+        })??;
+        let req = WirePacket::MediaStreamReq { media_id, offset };
+        write_framed_packet(&mut stream, &req).await?;
+        crate::receive_media_stream(&mut stream, dest_path, offset, progress).await
     }
 }
 

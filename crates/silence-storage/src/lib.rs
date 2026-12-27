@@ -609,6 +609,11 @@ impl EncryptedStore {
     pub fn save_media_blob(&self, ptr: &MediaPointer, ciphertext: &[u8]) -> Result<PathBuf> {
         let path = self.media_blob_path(&ptr.media_id);
         fs::write(&path, ciphertext)?;
+        self.register_existing_media_blob(ptr, &path)?;
+        Ok(path)
+    }
+
+    pub fn register_existing_media_blob(&self, ptr: &MediaPointer, path: &Path) -> Result<()> {
         let aad = [b"media:".as_slice(), &ptr.media_id].concat();
         let meta_enc = self.enc(&aad, ptr)?;
         self.conn.execute(
@@ -616,7 +621,7 @@ impl EncryptedStore {
              ON CONFLICT(media_id) DO UPDATE SET meta_enc = excluded.meta_enc, ciphertext_path = excluded.ciphertext_path",
             params![ptr.media_id.as_slice(), meta_enc, path.to_string_lossy().to_string()],
         )?;
-        Ok(path)
+        Ok(())
     }
 
     pub fn has_media_blob(&self, media_id: &[u8; 32]) -> bool {

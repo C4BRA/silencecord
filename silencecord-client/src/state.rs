@@ -133,6 +133,7 @@ pub struct AppState {
     pub decrypted_images: HashMap<[u8; 32], image::Handle>,
     pub gif_animations: HashMap<[u8; 32], GifAnimState>,
     pub pending_media_downloads: HashSet<[u8; 32]>,
+    pub media_downloads: HashMap<[u8; 32], (u64, u64)>,
 
     // Composer
     pub composer_text: String,
@@ -159,6 +160,7 @@ pub struct AppState {
 
     // Video player
     pub video_state: Option<VideoModalState>,
+    pub active_video_ptr: Option<MediaPointer>,
 
     // Toast notification
     pub toast: Option<(String, u8)>,
@@ -168,6 +170,7 @@ pub struct AppState {
     pub update_stage: UpdateStage,
     pub update_progress: DownloadProgress,
     pub last_bg_update_check_tick: u64,
+    pub update_retry_count: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -323,6 +326,7 @@ pub struct SnapshotData {
     pub peer_presence: HashMap<[u8; 32], PeerPresenceInfo>,
     pub official_invite_url: Option<String>,
     pub bot_invite_url: Option<String>,
+    pub media_downloads: HashMap<[u8; 32], (u64, u64)>,
 }
 
 impl AppState {
@@ -392,6 +396,7 @@ impl AppState {
             decrypted_images: HashMap::new(),
             gif_animations: HashMap::new(),
             pending_media_downloads: HashSet::new(),
+            media_downloads: HashMap::new(),
             composer_text: String::new(),
             reply_to_msg_id: None,
             send_embeds: true,
@@ -412,11 +417,13 @@ impl AppState {
             settings_relays_input: LocalProfile::default().relays.join(", "),
             settings_client_id_input: initial_cid,
             video_state: None,
+            active_video_ptr: None,
             toast: None,
             tick_counter: 0,
             update_stage: UpdateStage::Checking,
             update_progress,
             last_bg_update_check_tick: 0,
+            update_retry_count: 0,
         };
 
         let task = if config.enforce_updates {
@@ -559,6 +566,7 @@ impl AppState {
                 let ledger_directories = node.list_ledger_directories().await;
                 let peer_presence = node.peer_presence_map().await;
                 let (official_invite_url, bot_invite_url) = node.ledger_links().await;
+                let media_downloads = node.active_media_downloads().await;
                 SnapshotData {
                     net_status: node.net_status(),
                     my_address: node.my_address(),
@@ -571,6 +579,7 @@ impl AppState {
                     peer_presence,
                     official_invite_url,
                     bot_invite_url,
+                    media_downloads,
                 }
             },
             Message::RefreshResult,
@@ -581,6 +590,7 @@ impl AppState {
         match message {
             // ---- Mandatory Auto-Updater ----
             Message::StartUpdateCheck => {
+                self.update_retry_count = self.update_retry_count.saturating_add(1);
                 self.screen = Screen::Updating;
                 self.update_stage = UpdateStage::Checking;
                 self.conn_log.info("Updater", "Checking for signed release updates…");
@@ -922,6 +932,7 @@ impl AppState {
                 if snap.bot_invite_url.is_some() {
                     self.bot_invite_url = snap.bot_invite_url;
                 }
+                self.media_downloads = snap.media_downloads;
 
                 // Automatically decrypt any inline or locally-cached image/GIF previews in memory
                 let mut img_tasks = Vec::new();
@@ -1019,6 +1030,7 @@ impl AppState {
             Message::CloseModal => {
                 self.modal = Modal::None;
                 self.video_state = None;
+                self.active_video_ptr = None;
                 Task::none()
             }
             Message::CopyText(value, label) => {
@@ -1519,6 +1531,7 @@ impl AppState {
                 };
                 self.modal = Modal::VideoPlayer;
                 self.video_state = None;
+                self.active_video_ptr = Some(ptr.clone());
                 Task::perform(
                     async move {
                         let ct = node.download_media(&ptr).await.map_err(|e| e.to_string())?;
